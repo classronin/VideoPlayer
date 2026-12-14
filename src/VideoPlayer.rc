@@ -1,0 +1,5 @@
+// exe 图标与窗口图标用同一份 VideoPlayer.ico（项目根目录下的 370KB 多尺寸 ico）。
+// 资源 ID 用 1，App::CreateMainWindow 里按 MAKEINTRESOURCEW(1) 取。
+#define IDI_APPICON 1
+
+IDI_APPICON ICON "..\\VideoPlayer.ico"

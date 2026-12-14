@@ -1,0 +1,339 @@
+#include "Settings.h"
+
+#include <cwchar>
+#include <cwctype>
+#include <vector>
+
+// 为什么不用 GetPrivateProfile* / WritePrivateProfile*：
+//   1) 写回时会把整个文件里的注释全抹掉——用户手写的中文注解会在关窗那一刻消失；
+//   2) 只认 ANSI / UTF-16，写不出干净的 UTF-8 中文。
+// 所以自己按行读写：UTF-8（带 BOM，记事本/VS Code 都能正确显示），注释原样保留，
+// 只改我们自己的 key=value，其余字节一律不动。
+
+namespace {
+
+// exe 所在目录（不带结尾反斜杠）
+std::wstring ExeDir() {
+    wchar_t buf[MAX_PATH] = L"";
+    DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return L".";
+    std::wstring p(buf, n);
+    size_t slash = p.find_last_of(L"\\/");
+    if (slash == std::wstring::npos) return L".";
+    return p.substr(0, slash);
+}
+
+bool ReadText(const std::wstring& path, std::wstring& out) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER sz{};
+    if (!GetFileSizeEx(h, &sz) || sz.QuadPart <= 0 || sz.QuadPart > (1 << 20)) { CloseHandle(h); return false; }
+    std::string buf((size_t)sz.QuadPart, '\0');
+    DWORD got = 0;
+    const BOOL ok = ReadFile(h, buf.data(), (DWORD)buf.size(), &got, nullptr);
+    CloseHandle(h);
+    if (!ok) return false;
+    buf.resize(got);
+
+    size_t off = 0;
+    if (buf.size() >= 3 && (unsigned char)buf[0] == 0xEF && (unsigned char)buf[1] == 0xBB &&
+        (unsigned char)buf[2] == 0xBF)
+        off = 3;
+
+    // 先按 UTF-8 严格解；解不动就退回本机 ANSI（老 ini 是 ANSI 写的也能读）
+    UINT cp = CP_UTF8;
+    DWORD flags = MB_ERR_INVALID_CHARS;
+    int n = MultiByteToWideChar(cp, flags, buf.data() + off, (int)(buf.size() - off), nullptr, 0);
+    if (n <= 0) {
+        cp = CP_ACP;
+        flags = 0;
+        off = 0;
+        n = MultiByteToWideChar(cp, flags, buf.data(), (int)buf.size(), nullptr, 0);
+    }
+    if (n <= 0) return false;
+    std::wstring w((size_t)n, L'\0');
+    MultiByteToWideChar(cp, flags, buf.data() + off, (int)(buf.size() - off), w.data(), n);
+    out.swap(w);
+    return true;
+}
+
+bool WriteText(const std::wstring& path, const std::wstring& text) {
+    const int n = WideCharToMultiByte(CP_UTF8, 0, text.data(), (int)text.size(), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return false;
+    std::string buf(3, '\0');
+    buf[0] = (char)0xEF; buf[1] = (char)0xBB; buf[2] = (char)0xBF;   // BOM
+    buf.resize(3 + (size_t)n);
+    WideCharToMultiByte(CP_UTF8, 0, text.data(), (int)text.size(), buf.data() + 3, n, nullptr, nullptr);
+
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD wrote = 0;
+    const BOOL ok = WriteFile(h, buf.data(), (DWORD)buf.size(), &wrote, nullptr);
+    CloseHandle(h);
+    return ok != 0;
+}
+
+std::vector<std::wstring> SplitLines(const std::wstring& t) {
+    std::vector<std::wstring> out;
+    std::wstring cur;
+    for (wchar_t c : t) {
+        if (c == L'\n') {
+            if (!cur.empty() && cur.back() == L'\r') cur.pop_back();
+            out.push_back(cur);
+            cur.clear();
+        } else {
+            cur.push_back(c);
+        }
+    }
+    if (!cur.empty()) {
+        if (cur.back() == L'\r') cur.pop_back();
+        out.push_back(cur);
+    }
+    return out;
+}
+
+std::wstring JoinLines(const std::vector<std::wstring>& ls) {
+    std::wstring out;
+    out.reserve(ls.size() * 32);
+    for (const auto& l : ls) { out += l; out += L"\r\n"; }
+    return out;
+}
+
+std::wstring Trim(std::wstring s) {
+    size_t b = 0, e = s.size();
+    while (b < e && (iswspace(s[b]) || s[b] == 0xFEFF)) ++b;
+    while (e > b && iswspace(s[e - 1])) --e;
+    return s.substr(b, e - b);
+}
+
+// "[section]" → 返回 section 名；否则空
+std::wstring SectionOf(const std::wstring& line) {
+    const std::wstring t = Trim(line);
+    if (t.size() >= 3 && t.front() == L'[' && t.back() == L']') return t.substr(1, t.size() - 2);
+    return std::wstring();
+}
+
+bool IsComment(const std::wstring& line) {
+    const std::wstring t = Trim(line);
+    return !t.empty() && (t[0] == L';' || t[0] == L'#');
+}
+
+// "key = value" → key/value；注释、空行、节头都返回 false
+bool KeyValueOf(const std::wstring& line, std::wstring& key, std::wstring& val) {
+    if (IsComment(line) || !SectionOf(line).empty()) return false;
+    const size_t eq = line.find(L'=');
+    if (eq == std::wstring::npos) return false;
+    key = Trim(line.substr(0, eq));
+    val = Trim(line.substr(eq + 1));
+    return !key.empty();
+}
+
+bool FindValue(const std::vector<std::wstring>& ls, const wchar_t* sec, const wchar_t* key, std::wstring& out) {
+    std::wstring cur;
+    for (const auto& line : ls) {
+        const std::wstring s = SectionOf(line);
+        if (!s.empty()) { cur = s; continue; }
+        std::wstring k, v;
+        if (!KeyValueOf(line, k, v)) continue;
+        if (_wcsicmp(cur.c_str(), sec) == 0 && _wcsicmp(k.c_str(), key) == 0) { out = v; return true; }
+    }
+    return false;
+}
+
+int ToInt(const std::vector<std::wstring>& ls, const wchar_t* sec, const wchar_t* key, int dflt) {
+    std::wstring v;
+    if (!FindValue(ls, sec, key, v) || v.empty()) return dflt;
+    wchar_t* end = nullptr;
+    const long n = wcstol(v.c_str(), &end, 10);
+    return end == v.c_str() ? dflt : (int)n;
+}
+
+double ToPct(const std::vector<std::wstring>& ls, const wchar_t* sec, const wchar_t* key, double dflt) {
+    std::wstring v;
+    if (!FindValue(ls, sec, key, v) || v.empty()) return dflt;
+    wchar_t* end = nullptr;
+    const double d = wcstod(v.c_str(), &end);
+    if (end == v.c_str() || !(d > 0.0) || d > 100.0) return dflt;   // 空/负数/超过 100% 都退回默认
+    return d;
+}
+
+// 改一行 key=value；段里没有就在段内最后一组 key 之后补，段没有就在文件尾建段。
+// 注释、空行、顺序原样保留（不往段尾的空白/注释后面塞，免得看着像别人家的东西）。
+void SetKey(std::vector<std::wstring>& ls, const wchar_t* sec, const wchar_t* key, const std::wstring& val,
+            bool onlyIfMissing = false) {
+    const std::wstring newLine = std::wstring(key) + L"=" + val;
+    int head = -1;          // [sec] 所在行
+    int stop = (int)ls.size();
+    int lastKey = -1;       // 段内最后一个 key=value 行
+    std::wstring cur;
+    for (int i = 0; i < (int)ls.size(); ++i) {
+        const std::wstring s = SectionOf(ls[i]);
+        if (!s.empty()) {
+            if (head >= 0) { stop = i; break; }
+            cur = s;
+            if (_wcsicmp(cur.c_str(), sec) == 0) head = i;
+            continue;
+        }
+        if (head < 0) continue;
+        std::wstring k, v;
+        if (!KeyValueOf(ls[i], k, v)) continue;
+        lastKey = i;
+        if (_wcsicmp(k.c_str(), key) == 0) {
+            if (!onlyIfMissing) ls[i] = newLine;
+            return;
+        }
+    }
+    if (head >= 0) {
+        const int at = (lastKey >= 0) ? lastKey + 1 : head + 1;
+        ls.insert(ls.begin() + at, newLine);
+    } else {
+        if (!ls.empty() && !Trim(ls.back()).empty()) ls.push_back(L"");
+        ls.push_back(std::wstring(L"[") + sec + L"]");
+        ls.push_back(newLine);
+    }
+}
+
+// 首次运行写一份带中文注解的 ini：用户是英盲，模板比事后猜有用。
+const wchar_t* kTemplate = LR"(; VideoPlayer 配置 —— 这个文件可以手改，改完重开程序生效。
+; 分号开头的行是注解：程序不读，也不会删，随手写中文没关系。
+;
+; [window] 窗口位置与状态
+;   left/top/right/bottom  窗口外框（屏幕像素），不用手填，拖动后自动记
+;   maximized              1 = 启动时最大化
+;   borderless             1 = 无边框（F11 切换时自动记）
+;   fullscreen             1 = 真全屏（双击切换时自动记）
+;
+; [playback] 播放状态
+;   loop                   1 = 循环当前片（0 = 播完接下一个）
+;   muted                  1 = 静音
+;   hud_hidden             1 = 启动时隐藏底栏（Ctrl 切换时自动记）
+;
+; [subtitle] 字幕
+;   px                     字号增量（屏幕像素，Alt + / - 每次 2px）
+;   shift                  垂直位移（像素，正数往上，Alt ↑ / ↓ 每次 2px）
+;
+; [seek] 键盘快进退，按「片长的百分比」算
+;   left_pct               ← / → 一次跳多少 %（默认 0.05，即万分之五）
+;   up_pct                 ↑ / ↓ 一次跳多少 %（默认 10）
+;   例：2 小时的片，left_pct=0.05 一跳约 3.6 秒；up_pct=10 就是 12 分钟。
+;   可以写小数，例如 0.05 / 2.5。
+;
+; [cache] 帧仓（已解码的画面留多少在显存里）
+;   px                     入仓帧宽度，默认 0 = 跟随窗口（仓里的帧和屏幕 1:1，不糊也不浪费）。
+;                          帧一解出来就在显卡里缩到这个宽度再进仓，所以仓里装的是「缩过的画面」：
+;                          4K 片开在 1920 窗口里，一帧从 12.7MB 降到 3.1MB，一仓多装 4 倍，
+;                          逐格前后走不用再碰解封装。写死一个数（如 1280）就更浅但更省显存。
+;   mb                     单位 MB，默认 256。装的是播放头身后 1 秒 + 身前 8 帧，超了按远近淘汰。
+;                          数值越大，来回点格越不吃力；显存不够时改小。
+
+[window]
+maximized=0
+borderless=0
+fullscreen=0
+
+[playback]
+loop=1
+muted=1
+hud_hidden=0
+
+[subtitle]
+px=0
+shift=0
+
+[seek]
+left_pct=0.05
+up_pct=10
+
+[cache]
+px=0
+mb=256
+)";
+
+}  // namespace
+
+void Settings::Load() {
+    path_ = ExeDir() + L"\\VideoPlayer.ini";
+
+    std::wstring text;
+    if (!ReadText(path_, text)) {          // 没有就落一份带注解的模板，用户能直接看着改
+        WriteText(path_, kTemplate);
+        text = kTemplate;
+    }
+    const auto ls = SplitLines(text);
+
+    const int l = ToInt(ls, L"window", L"left", INT_MIN);
+    const int t = ToInt(ls, L"window", L"top", INT_MIN);
+    const int r = ToInt(ls, L"window", L"right", INT_MIN);
+    const int b = ToInt(ls, L"window", L"bottom", INT_MIN);
+    if (l != INT_MIN && t != INT_MIN && r != INT_MIN && b != INT_MIN && r > l + 200 && b > t + 120) {
+        rect = RECT{ l, t, r, b };
+        hasRect = true;
+    }
+    maximized = ToInt(ls, L"window", L"maximized", 0) != 0;
+    borderless = ToInt(ls, L"window", L"borderless", 0) != 0;
+    fullscreen = ToInt(ls, L"window", L"fullscreen", 0) != 0;
+    loop = ToInt(ls, L"playback", L"loop", 1) != 0;
+    muted = ToInt(ls, L"playback", L"muted", 1) != 0;
+    hudHidden = ToInt(ls, L"playback", L"hud_hidden", 0) != 0;
+    subPx = ToInt(ls, L"subtitle", L"px", 0);
+    subShift = ToInt(ls, L"subtitle", L"shift", 0);
+    seekPctLeft = ToPct(ls, L"seek", L"left_pct", 0.05);
+    seekPctUp = ToPct(ls, L"seek", L"up_pct", 10.0);
+    cacheMB = ToInt(ls, L"cache", L"mb", 256);
+    if (cacheMB < 32) cacheMB = 32;
+    if (cacheMB > 2048) cacheMB = 2048;
+    cachePx = ToInt(ls, L"cache", L"px", 0);
+    if (cachePx < 0) cachePx = 0;
+    if (cachePx > 7680) cachePx = 7680;
+    if (cachePx > 0 && cachePx < 320) cachePx = 320;
+}
+
+void Settings::Save() const {
+    if (path_.empty()) return;
+
+    std::wstring text;
+    std::vector<std::wstring> ls;
+    if (ReadText(path_, text)) ls = SplitLines(text);
+
+    auto put = [&ls](const wchar_t* sec, const wchar_t* key, const std::wstring& v) { SetKey(ls, sec, key, v); };
+    // 只补缺不覆盖：这两个数用户会在关程序时手改，运行时我们自己从不改它们，
+    // 覆盖回去等于把用户的编辑吞掉（实测：运行中改成 2.5，关窗后被打回 1）。
+    auto putOnce = [&ls](const wchar_t* sec, const wchar_t* key, const std::wstring& v) {
+        SetKey(ls, sec, key, v, true);
+    };
+    auto puti = [&](const wchar_t* sec, const wchar_t* key, int v) { put(sec, key, std::to_wstring(v)); };
+    auto putp = [&](const wchar_t* sec, const wchar_t* key, double v) {
+        wchar_t s[32];
+        swprintf_s(s, L"%g", v);     // 注意：wsprintf 不支持 %g（会写出一个 "g"），浮点必须 swprintf_s
+        putOnce(sec, key, s);
+    };
+
+    if (hasRect) {
+        puti(L"window", L"left", rect.left);
+        puti(L"window", L"top", rect.top);
+        puti(L"window", L"right", rect.right);
+        puti(L"window", L"bottom", rect.bottom);
+    }
+    puti(L"window", L"maximized", maximized ? 1 : 0);
+    puti(L"window", L"borderless", borderless ? 1 : 0);
+    puti(L"window", L"fullscreen", fullscreen ? 1 : 0);
+    puti(L"playback", L"loop", loop ? 1 : 0);
+    puti(L"playback", L"muted", muted ? 1 : 0);
+    puti(L"playback", L"hud_hidden", hudHidden ? 1 : 0);
+    puti(L"subtitle", L"px", subPx);
+    puti(L"subtitle", L"shift", subShift);
+    putp(L"seek", L"left_pct", seekPctLeft);
+    putp(L"seek", L"up_pct", seekPctUp);
+    wchar_t mb[16];
+    swprintf_s(mb, L"%d", cacheMB);
+    putOnce(L"cache", L"mb", mb);
+    wchar_t cpx[16];
+    swprintf_s(cpx, L"%d", cachePx);
+    putOnce(L"cache", L"px", cpx);
+
+    WriteText(path_, JoinLines(ls));
+}
+
+

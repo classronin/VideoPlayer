@@ -1,0 +1,180 @@
+#pragma once
+#include "Common.h"
+#include "Gfx.h"
+#include "Hud.h"
+#include "Audio.h"
+#include "Player.h"
+#include "Render2D.h"
+#include "Settings.h"
+#include "Sub.h"
+
+class App {
+public:
+    int Run(HINSTANCE hInst, const std::wstring& openPath = L"");
+
+private:
+    static LRESULT CALLBACK WndProcStatic(HWND, UINT, WPARAM, LPARAM);
+    LRESULT Handle(HWND, UINT, WPARAM, LPARAM);
+
+    bool CreateMainWindow(HINSTANCE hInst);
+    void StartRender();
+    void StopRender();
+    void RenderLoop();
+    void DoScreenshotInRender();
+
+    void OpenPath(const std::wstring& path);
+    void PlayIndex(int idx);
+    void Advance();
+    void ToggleMaximize();
+    // F11 = 边框/无边框：只换外框样式，尺寸/位置/最大化状态都不动，写 ini。
+    // 无边框但非全屏时，四边四角有 8px 命中区（WM_NCHITTEST），照样能拖边改大小。
+    void ToggleBorderless();
+    void SyncBorderlessPlacement();   // 无边框期间跟着实际外框更新"切换前的摆放"
+    // 双击 = 真全屏：WS_POPUP + 铺满监视器 rcMonitor（连任务栏一起盖住）+ 置顶，写 ini。
+    void ToggleFullscreen();
+    void TogglePause();
+    void SeekByPercent(double pct, int sign);   // ←/→ = 1%，↑/↓ = 10%（时长百分比，ini 可改）
+    void ToggleHud();          // 中键 / Tab：只切 UI 渲染，不动播放与连播逻辑
+    void RequestScreenshot();
+    void OpenMediaDialog();
+    void OpenSubDialog();
+    void LoadSubtitle(const std::wstring& path);
+    void CycleSubtitle();      // S：内嵌字幕轨循环（关 → 1 → 2 → …）
+    void ApplyWindowPlacement();   // 用 ini 里的矩形/最大化状态摆窗口并显示
+    // 往 HKCU 写 Applications\VideoPlayer.exe（FriendlyAppName / DefaultIcon / shell\open\command）
+    // 与 SupportedTypes + 各扩展名的 OpenWithList：这样「属性→打开方式」和右键「打开方式」里都有本项目，
+    // 而且命令带 "%1"（双击文件时把路径传进来）。只写 HKCU，不动系统默认关联、不需要管理员。
+    void RegisterOpenWith();
+    // ini：每次干净关窗都写（谁最后关谁的值生效），只有"同一时刻几个实例一起写"这一件事
+    // 需要用一把命名互斥量串起来。
+    void SaveSettingsIfLast();
+    // 目录内步进：delta = +1 下一个、-1 上一个；到列表两端按环绕处理
+    // （最后一个再往后 → 首序第一个；第一个再往前 → 尾序最后一个），与循环开关无关。
+    void StepFile(int delta);
+
+    HudLayout LayoutForHit();
+    double ViewSpan() const;
+    double TimeAtX(float x);
+    void ApplyZoom(float factor, float ax, float ay);
+    void SetStretch(double s, float anchorX);   // 时间轴缩放：1 = 全片铺满，>1 = 只显示一段
+    void StretchToSpan(double span, float anchorX);   // 直接给可视跨度（秒），按住滚轮连续缩放用
+    void ResetTimeline();                             // 时间轴归 1（只归时间轴，不碰画面）
+    bool VideoPlacement(int vw, int vh, RECT& dst, RECT& src, RECT* full = nullptr);
+    void ClampPan();          // 位移边界：照 ImageBrowser::ComputeLayout 的 LimitOffsets
+    void ResetView();
+    // 窗口尺寸（客户区，不是外框）与视频比例。两套模式互不相干：
+    //   无边框窗口态（非最大化）= 适配视频：打开/换片/F11 进来 都按比例收窗口，拖边锁比例；
+    //   有边框（非最大化）     = 不适配：打开不动尺寸，拖边不锁比例，交系统原样拖。
+    // 最大化 / 真全屏一律不参与（画面适配窗口，窗口不迁就视频）。
+    bool AspectLocked() const; // 仅无边框窗口态：未最大化 且 画面未缩放（m_k/m_ox/m_oy 都是默认值）
+    double EffectiveAspect() const;  // 源宽高比按当前旋转换算后的有效比例（0 = 未知）
+    void SetClientSizeKeepingCenter(int cw, int ch);   // 默认 1280x720 / 回有边框时归位
+    void SyncFrameFromClient();   // 把当前客户区记成"画框"基准（只在用户手动拖完/换模式时调）
+    // 仅无边框普通窗口：把当前客户区的长边/短边当画框，框的方向跟视频走，视频等比塞进去
+    // （16:9 → 1280x720，9:16 → 720x1280，4:3 → 960x720，2.39:1 → 1280x536）。
+    // ignoreZoom=true：换片时用（视图紧随其后会复位，缩放状态不该挡住适配）。
+    void FitWindowToVideo(bool ignoreZoom = false);
+
+    // 画框基准：适配只读它、不改它。若拿"当前客户区"当框，每适配一次就被内接缩一圈，
+    // 连播几集窗口会一路缩下去（16:9 → 4:3 → 16:9 是 1280x720 → 960x720 → 960x540）。
+    int m_frameW = 1280, m_frameH = 720;
+    RECT m_fsClient{};          // 进全屏那一刻的客户区（全屏中关程序要存它，不是全屏矩形）
+    bool m_restoring = false;   // 启动恢复 ini 矩形期间：F11 那次适配不许改尺寸
+
+    HWND m_hwnd = nullptr;
+    Settings m_cfg;            // 与 exe 同级的 VideoPlayer.ini
+    Gfx m_gfx;
+    Render2D m_r2d;
+    bool m_r2dReady = false;
+    Hud m_hud;
+    Audio m_audio;
+    Player m_player;
+    Sub m_sub;              // 字幕：libass 渲染，HUD 之前叠在画面上
+    std::mutex m_subMtx;    // UI 线程换字幕 / 渲染线程取帧，同一把锁
+
+    std::vector<std::wstring> m_files;
+    int m_index = -1;
+
+    std::atomic<bool>   m_loop{ true };
+    std::atomic<bool>   m_muted{ true };
+    std::atomic<float>  m_k{ 1.0f };
+    std::atomic<float>  m_ox{ 0.0f }, m_oy{ 0.0f };
+    std::atomic<double> m_stretch{ 1.0 };     // 时间轴放大倍率
+    std::atomic<double> m_viewStart{ 0.0 };   // 时间轴可视窗口左端（秒）
+    std::atomic<unsigned long long> m_zoomT{ 0 };   // 上次进度条缩放的时刻（播放中停手 1 秒回全片）
+    bool   m_mmbDown = false;        // 按住滚轮拖动 = 平移时间轴（Blender view_pan）
+    int    m_mmbX = 0;               // 按下时的客户区 x
+    double m_mmbStart0 = 0.0;        // 按下时的视窗左端
+    std::atomic<int>    m_rot{ 0 };
+    bool m_flipH = false;        // 水平翻转（按"看到的画面"定义，绘制时再换算到源空间）
+    bool m_flipV = false;        // 垂直翻转
+    bool m_help = false;         // F1 快捷信息覆盖层
+    std::atomic<int>    m_vidW{ 0 }, m_vidH{ 0 };   // 最近一帧的视频尺寸（UI 线程做位移钳制用）
+    double m_aspect = 0.0;      // 视频源宽高比（w/h，0 = 未知）；90/270 旋转时取倒数
+
+    std::thread m_render;
+    std::mutex m_mediaMtx;      // 保护 Player 的帧纹理不被换文件时释放
+    std::atomic<bool> m_renderQuit{ false };
+    std::atomic<bool> m_dirty{ true };
+    std::atomic<bool> m_pendingResize{ false };
+    std::atomic<int>  m_newW{ 0 }, m_newH{ 0 };
+    int m_resizeFailStreak = 0;   // 渲染线程内用：ResizeBuffers 连续失败计数（节流重试）
+    std::atomic<bool> m_shotRequest{ false };
+    std::atomic<bool> m_advancePosted{ false };
+    std::atomic<bool> m_presented{ false };   // 首帧已 Present（Run 等它再 ShowWindow，消白闪）
+    bool m_spaceFromKey = false;      // 空格已在 WM_KEYDOWN 处理过，WM_CHAR 不再重复切换
+    std::atomic<bool> m_finished{ false };   // 列表播完且不循环，停在最后一帧
+    std::wstring m_shotPath;
+
+    bool m_haveFrame = false;
+    VidFrameInfo m_last{};
+    bool m_inPlayIndex = false;   // 只在 UI 线程用：挡住 MessageBox 模态循环里的重入换片
+
+    // 换片冻结帧：切片时把当前这帧纹理自己 AddRef 留一份，解码器 Close 了它也还在。
+    // 新片首帧到位前一直画它，避免"旧片已关、新片首帧没解出来"这段黑屏（黑闪）。
+    bool m_freezeOn = false;
+    bool m_mpvFirst = false;                       // 新片第一格 mpv 画面已出（之前用冻帧顶，防黑闪）
+    VidFrameInfo m_freeze{};
+    double m_freezeDur = 0.0, m_freezePos = 0.0;   // 冻住时的时长/位置，进度板沿用，不闪成灰
+
+    // mpv 那条路没有"仓里的帧"可冻，只能把它的目标纹理自己留一份（AddRef）。
+    // 用途有两个：换片空窗、以及拖动/点击进度条时目标格还没解出来的那一小段 ——
+    // 都不许让 backbuffer 空着（那一下黑就是黑闪）。
+    // 换片/预览时的垫底：用的是 mpv 拷出来的静态快照（Mpv::m_snapTex），不是活纹理
+    bool m_freezeMpvOn = false;
+    bool m_pendingViewReset = false;               // 视图复位推迟到新片首帧，冻结帧才不会被重置成 100%
+    bool m_pendingFit = false;                     // 开片时尺寸还没到，等它到了再按比例适配窗口
+    double m_openWatch = 0.0;                      // 本轮开片的时刻（异步失败检测用）
+    bool m_openFailReported = false;
+    void ClearFreeze();
+
+    // 无边框最大化（双击）：进来时记住样式与摆放，退出时原样还回去
+    bool m_borderless = false;
+    bool m_fullscreen = false;      // 真全屏（双击）；退出时先还原样式与摆放
+    WINDOWPLACEMENT m_savedPl{ sizeof(WINDOWPLACEMENT) };
+    // 无边框态的"最大化"是自己算的：铺工作区、不盖任务栏（盖任务栏的那个是双击真全屏）。
+    // 无边框没有 WS_CAPTION，系统 SW_MAXIMIZE 会直接铺满监视器，语义和双击撞车，所以不用它。
+    bool m_blMax = false;
+    RECT m_blMaxRestore{};
+    LONG_PTR m_savedStyle = 0, m_savedExStyle = 0;
+    // 全屏单独一套"切换前状态"：无边框状态下也能进全屏再原样退回无边框，不会把边框抢回来
+    WINDOWPLACEMENT m_fsPl{ sizeof(WINDOWPLACEMENT) };
+    LONG_PTR m_fsStyle = 0, m_fsExStyle = 0;
+
+    bool m_dragPan = false;
+    bool m_dragWin = false;
+    bool m_dragSeek = false;
+    POINT m_dragOrigin{};
+    float m_originOx = 0, m_originOy = 0;
+    RECT m_winOrigin{};
+    bool m_hoverBar = false;
+    float m_hoverX = 0;
+    double m_scrubSec = -1.0;   // 拖动预览的当前目标（帧量化后的秒，-1 = 没在拖）
+    bool m_hudHidden = false;   // 底栏隐藏：只影响绘制与命中；会写 ini（下次启动保持）
+    int  m_subPx = 0;           // 字幕字号增量（屏幕像素）
+    int  m_subShift = 0;        // 字幕垂直位移（屏幕像素，正 = 往上）
+    uint64_t m_subSeekGen = 0;  // 上次已处理到的 seek 代数（变了就清 libass 事件）
+    bool m_ctrlDown = false;    // 单独按 Ctrl 切进度板：按下标记（松手时才切）
+    RECT m_restore{};
+    float m_dpi = 96.0f;
+};
