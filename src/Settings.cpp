@@ -209,6 +209,19 @@ const wchar_t* kTemplate = LR"(; VideoPlayer 配置 —— 这个文件可以手
 ;   loop                   1 = 循环当前片（0 = 播完接下一个）
 ;   muted                  1 = 静音
 ;   hud_hidden             1 = 启动时隐藏底栏（Ctrl 切换时自动记）
+;   resume                 1 = 双击同一部片从上次停的地方继续（A/Z 换片、连播不续播）
+;                          位置存在同目录的 VideoPlayer.db 里，删了那个文件就是"全部从零"
+;
+; [diag] 起播计时（排查"打开后黑底多久"用，平时不用管）
+;   startup                1 = 每次启动把下面五个毫秒数写回本文件，0 = 不写
+;   ms_gfx                 程序写：D3D11 设备与交换链就绪（从进程启动算）
+;   ms_mpv                 程序写：mpv 初始化 + 渲染上下文就绪
+;   ms_first               程序写：首帧进交换链
+;   ms_total               程序写：窗口显示（用户在屏幕上看到窗口的那一刻）
+;   ms_switch              程序写：最近一次 A/Z 换片（PlayIndex 全程）的耗时，毫秒
+;                          换片后关窗看这一行：>200 说明换片本身在卡，<50 说明沙漏在别处
+;   ms_video               程序写：mpv 的第一格画面真上屏（不是 HUD 空帧）。与 ms_first 的差
+;                          = 窗口已经出现、画面还没来的那段"干等"。要重测就把这行删掉
 ;
 ; [subtitle] 字幕
 ;   px                     字号增量（屏幕像素，Alt + / - 每次 2px）
@@ -237,6 +250,7 @@ fullscreen=0
 loop=1
 muted=1
 hud_hidden=0
+resume=1
 
 [subtitle]
 px=0
@@ -249,6 +263,9 @@ up_pct=10
 [cache]
 px=0
 mb=256
+
+[diag]
+startup=0
 )";
 
 }  // namespace
@@ -277,6 +294,14 @@ void Settings::Load() {
     loop = ToInt(ls, L"playback", L"loop", 1) != 0;
     muted = ToInt(ls, L"playback", L"muted", 1) != 0;
     hudHidden = ToInt(ls, L"playback", L"hud_hidden", 0) != 0;
+    resume = ToInt(ls, L"playback", L"resume", 1) != 0;
+    diagStartup = ToInt(ls, L"diag", L"startup", 0) != 0;
+    msGfx = ToInt(ls, L"diag", L"ms_gfx", 0);
+    msMpv = ToInt(ls, L"diag", L"ms_mpv", 0);
+    msFirst = ToInt(ls, L"diag", L"ms_first", 0);
+    msTotal = ToInt(ls, L"diag", L"ms_total", 0);
+    msSwitch = ToInt(ls, L"diag", L"ms_switch", 0);
+    msVideo = ToInt(ls, L"diag", L"ms_video", 0);
     subPx = ToInt(ls, L"subtitle", L"px", 0);
     subShift = ToInt(ls, L"subtitle", L"shift", 0);
     seekPctLeft = ToPct(ls, L"seek", L"left_pct", 0.05);
@@ -322,6 +347,21 @@ void Settings::Save() const {
     puti(L"playback", L"loop", loop ? 1 : 0);
     puti(L"playback", L"muted", muted ? 1 : 0);
     puti(L"playback", L"hud_hidden", hudHidden ? 1 : 0);
+    // resume 是用户偏好：程序从不改它，只补缺（运行中手改 0 不该被关窗时的旧值打回去）
+    putOnce(L"playback", L"resume", resume ? L"1" : L"0");
+    // 起播计时：只有开关开着才写这几行（关着时连 key 都不出现，ini 保持干净）
+    if (diagStartup) {
+        put(L"diag", L"startup", L"1");
+        puti(L"diag", L"ms_gfx", msGfx);
+        puti(L"diag", L"ms_mpv", msMpv);
+        puti(L"diag", L"ms_first", msFirst);
+        puti(L"diag", L"ms_total", msTotal);
+        puti(L"diag", L"ms_switch", msSwitch);
+        puti(L"diag", L"ms_video", msVideo);
+    } else {
+        // 关掉时要把 1 改回 0：用 putOnce 会让"运行中手改成 0"永远关不掉（值留在文件里下次又读成 1）
+        put(L"diag", L"startup", L"0");
+    }
     puti(L"subtitle", L"px", subPx);
     puti(L"subtitle", L"shift", subShift);
     putp(L"seek", L"left_pct", seekPctLeft);

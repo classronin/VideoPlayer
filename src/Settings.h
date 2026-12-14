@@ -16,6 +16,20 @@ struct Settings {
     bool  loop = true;
     bool  muted = true;
     bool  hudHidden = false;    // 底栏隐藏状态也记着（极客风俗：关掉就关掉，别偷偷回来）
+    // 续播：双击/拖入/命令行打开同一部片时，从 VideoPlayer.db 里记的位置继续。
+    // A/Z 换片与连播**不续播**（那里要的是"从头看下一集"，不是"接着上次"）。
+    bool  resume = true;        // [playback] resume
+    // 起播计时：只在排查"打开后黑底多久"时开。开了就把下面四个毫秒数写回本文件，
+    // 内容不是日志、不落别处、界面一个字都不显示。默认 0 = 连写都不写。
+    bool  diagStartup = false;  // [diag] startup
+    int   msGfx = 0;            // D3D11 设备 + 交换链就绪（从进程启动算）
+    int   msMpv = 0;            // mpv 初始化 + 渲染上下文就绪
+    int   msFirst = 0;          // 首帧进交换链
+    int   msTotal = 0;          // 窗口显示（Run 里交给外壳之前的最后一步）
+    int   msSwitch = 0;         // 最近一次 A/Z（步进换片）PlayIndex 的耗时，毫秒
+    // 视频首帧真上屏（mpv 的第一格画面，不是 HUD 空帧）。与 ms_first 的差 = 窗口出现后
+    // 还要干瞪着等多久才动。只有 diag 开着才写。
+    int   msVideo = 0;
     int   subPx = 0;            // 字幕字号增量（屏幕像素，Alt + / -）
     int   subShift = 0;         // 字幕垂直位移（屏幕像素，正 = 往上，Alt ↑ / ↓）
     // 键盘快进退的步长按"时长百分比"算（固定秒数在短片里会一步跳完整片）：

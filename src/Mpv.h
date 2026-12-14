@@ -36,7 +36,12 @@ public:
     bool Render();
     void ReportSwap();
 
-    bool Open(const std::wstring& path);
+    // start > 0：作为 loadfile 的 per-file 选项（`start=<秒>`）交给 mpv，它从那个位置开始解码/出帧。
+    // 这样续播**第一帧就是续播画面**，不存在"先出 0 秒那一帧、再跳过去"。
+    // 依据：mpv 源码 command.c:6584-6588 把 loadfile 第 4 个参数按 key/value 记进 playlist entry，
+    // loadfile.c:1897 load_per_file_options 再当命令行选项套上；`start` 在 options.c:1176
+    // 的 watch_later_options 名单里，属于 per-file 选项。设失败也只是被忽略（返回码不检查），不会打不开。
+    bool Open(const std::wstring& path, double start = 0.0);
     void Close();
     bool Opened() const { return m_loaded.load(); }
 
@@ -117,7 +122,7 @@ private:
     std::atomic<double> m_dur{ 0.0 };
     // time-pos / pause 由事件线程观察着写，谁也不许在渲染线程里同步问 mpv：
     // mpv_get_property 要等 core 锁，core 正在 loadfile 时它能把渲染线程挂住几秒。
-    std::atomic<double> m_tp{ 0.0 };
+    mutable std::atomic<double> m_tp{ 0.0 };   // mutable：TimePos() 是 const，但会顺手刷新这个缓存
     std::atomic<bool> m_pause{ false };
     // seek 门控：命令回复计数 + core 的 seeking 属性。两个都给，才是可靠的"在途"判据。
     std::atomic<int> m_pendingSeek{ 0 };

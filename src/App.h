@@ -1,5 +1,6 @@
 #pragma once
 #include "Common.h"
+#include "Db.h"
 #include "Gfx.h"
 #include "Hud.h"
 #include "Audio.h"
@@ -10,7 +11,9 @@
 
 class App {
 public:
-    int Run(HINSTANCE hInst, const std::wstring& openPath = L"");
+    // t0：进程启动时刻（GetTickCount64，main.cpp 里取）。只有 [diag] startup=1 时才有意义，
+    // 用来把"从点开文件到看见窗口"拆成 gfx/mpv/first/total 四段。
+    int Run(HINSTANCE hInst, const std::wstring& openPath = L"", unsigned long long t0 = 0);
 
 private:
     static LRESULT CALLBACK WndProcStatic(HWND, UINT, WPARAM, LPARAM);
@@ -23,7 +26,10 @@ private:
     void DoScreenshotInRender();
 
     void OpenPath(const std::wstring& path);
-    void PlayIndex(int idx);
+    // resume=true：用户主动打开（双击/拖入/F3/命令行），按库里的位置续播；
+    // false：A/Z 步进与连播，一律从头（那里要的是"接着看下一集"，不是"接着上次"）。
+    void PlayIndex(int idx, bool resume = false);
+    void SavePlayPos();        // 把当前片的位置写进 VideoPlayer.db（换片前、关窗前各一次）
     void Advance();
     void ToggleMaximize();
     // F11 = 边框/无边框：只换外框样式，尺寸/位置/最大化状态都不动，写 ini。
@@ -54,6 +60,8 @@ private:
 
     HudLayout LayoutForHit();
     double ViewSpan() const;
+    // 帧率：真实值优先；刚开片还没到时就先用库里记过的（时间轴量化、一格一帧的缩放都吃它）
+    double OpenFps() const;
     double TimeAtX(float x);
     void ApplyZoom(float factor, float ax, float ay);
     void SetStretch(double s, float anchorX);   // 时间轴缩放：1 = 全片铺满，>1 = 只显示一段
@@ -83,6 +91,7 @@ private:
 
     HWND m_hwnd = nullptr;
     Settings m_cfg;            // 与 exe 同级的 VideoPlayer.ini
+    Db m_db;                   // 与 exe 同级的 VideoPlayer.db（元数据/位置/轨道/最近）
     Gfx m_gfx;
     Render2D m_r2d;
     bool m_r2dReady = false;
@@ -109,6 +118,12 @@ private:
     bool m_flipH = false;        // 水平翻转（按"看到的画面"定义，绘制时再换算到源空间）
     bool m_flipV = false;        // 垂直翻转
     bool m_help = false;         // F1 快捷信息覆盖层
+    bool m_autoSubPending = false;   // 内嵌字幕轨还在后台探测：就绪后自动挂第一条
+    // ── VideoPlayer.db 接进来的四件事 ────────────────────────────────────────
+    MediaRec m_curRec{};                        // 当前片在库里的记录（换片那一刻读一次）
+    std::atomic<double> m_openCacheDur{ 0.0 };  // 本次开片的缓存时长：真实 duration 到之前进度条先用它
+    int  m_wantSub = -2;         // 本片想要的字幕轨（-2 = 没记录；-1 = 上次是关的；>=0 = 指定）
+    bool m_metaSaved = false;    // 本片的时长/尺寸/帧率已写回库（每片只写一次）
     std::atomic<int>    m_vidW{ 0 }, m_vidH{ 0 };   // 最近一帧的视频尺寸（UI 线程做位移钳制用）
     double m_aspect = 0.0;      // 视频源宽高比（w/h，0 = 未知）；90/270 旋转时取倒数
 
@@ -135,7 +150,9 @@ private:
     bool m_freezeOn = false;
     bool m_mpvFirst = false;                       // 新片第一格 mpv 画面已出（之前用冻帧顶，防黑闪）
     VidFrameInfo m_freeze{};
-    double m_freezeDur = 0.0, m_freezePos = 0.0;   // 冻住时的时长/位置，进度板沿用，不闪成灰
+    // 冻帧只负责画面，不给进度条供数：进度条的"换片空窗"由 m_pendingViewReset 管，
+    // 一律按新片画（pos=0）。旧版这里有一对 m_freezeDur/m_freezePos 供进度板沿用，
+    // 结果是按 A/Z 时进度条先跳到旧片那一格（拖动后更是跳到光标位置），再被拉回 0。
 
     // mpv 那条路没有"仓里的帧"可冻，只能把它的目标纹理自己留一份（AddRef）。
     // 用途有两个：换片空窗、以及拖动/点击进度条时目标格还没解出来的那一小段 ——
@@ -143,6 +160,8 @@ private:
     // 换片/预览时的垫底：用的是 mpv 拷出来的静态快照（Mpv::m_snapTex），不是活纹理
     bool m_freezeMpvOn = false;
     bool m_pendingViewReset = false;               // 视图复位推迟到新片首帧，冻结帧才不会被重置成 100%
+    // 进程启动零点（GetTickCount64）。渲染线程记 [diag] ms_video 时要它，所以留在成员上。
+    unsigned long long m_t0 = 0;
     bool m_pendingFit = false;                     // 开片时尺寸还没到，等它到了再按比例适配窗口
     double m_openWatch = 0.0;                      // 本轮开片的时刻（异步失败检测用）
     bool m_openFailReported = false;

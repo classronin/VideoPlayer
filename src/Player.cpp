@@ -12,7 +12,17 @@ static enum AVPixelFormat GetFormatCb(AVCodecContext*, const enum AVPixelFormat*
     return fmt[0];
 }
 
-Player::~Player() { Close(); }
+Player::~Player() {
+    Close();
+    // 常驻探测线程在这里收（程序退出/对象销毁才 join，运行中一个 join 都没有）
+    {
+        std::lock_guard<std::mutex> lk(m_probeMtx);
+        m_probeQuit = true;
+    }
+    m_probeCv.notify_all();
+    if (m_probeThread.joinable()) m_probeThread.join();
+    if (m_hwDev) av_buffer_unref(&m_hwDev);   // Close 里故意留着，这里才放
+}
 
 void Player::SetCacheMB(int mb) {
     m_cacheMB = mb < 32 ? 32 : (mb > 2048 ? 2048 : mb);
@@ -63,6 +73,112 @@ void Player::EnumSubStreams() {
                           st->codecpar->codec_id == AV_CODEC_ID_SSA);
         m_subStreams.push_back(info);
     }
+}
+
+// m_subStreams 的对外出口：返回拷贝。探测线程在写它（EnumSubStreams），
+// UI 线程要读就得拿同一把读取权，返回引用等于把数据交给锁外的人。
+std::vector<Player::SubStreamInfo> Player::SubStreams() const {
+    std::lock_guard<std::mutex> rl(m_subReadMtx);
+    return m_subStreams;
+}
+
+// ── 字幕探测线程（常驻）─────────────────────────────────────────────────
+// 为什么不让 UI 线程自己探：Open 里原来直接 avformat_open_input + find_stream_info，
+// 4K HEVC 的 mkv 在机械盘上这一对要一到两秒，期间消息循环不转 —— 画面停在旧帧、
+// 系统光标变沙漏，用户看到的就是「换个片子像卡死」。这两步只为了知道「有没有文本字幕轨」，
+// 完全可以晚半秒到：mpv 自己本来就是异步 loadfile，画面先出来。
+//
+// 为什么是常驻线程而不是每次 new 一个：上一版用一次性线程 + join 收尾，频繁开关片时
+// UI 线程要等上一个探测真的退出（avformat 卡在解码探测里时回调不一定生效），
+// 表现就是「连续按 A/Z 转沙漏、像死循环」。现在换片只是把代号往前推，
+// 在跑的任务自己发现代号变了就扔结果，UI 线程一个 join 都不做。
+int Player::ProbeInterrupt(void* o) {
+    Player* p = static_cast<Player*>(o);
+    return p->m_probeGen.load() != p->m_probeCurGen.load() ? 1 : 0;
+}
+
+void Player::StartSubProbe(const std::wstring& path) {
+    {
+        std::lock_guard<std::mutex> rl(m_subReadMtx);
+        CloseSubCodecLocked();
+        if (m_sfmt) avformat_close_input(&m_sfmt);
+        m_subStreams.clear();
+    }
+    m_subSel = -1;
+    m_subReady = false;
+    {
+        std::lock_guard<std::mutex> lk(m_probeMtx);
+        m_probePath = path;
+        ++m_probeReqGen;
+        m_probeGen = m_probeReqGen;      // 旧任务立刻失效（它的 IO 会在中断回调里退出）
+        if (!m_probeThread.joinable())
+            m_probeThread = std::thread(&Player::SubProbeProc, this);
+    }
+    m_probeCv.notify_all();
+}
+
+void Player::StopSubProbe() {
+    // 只作废，不 join：join 等于把 UI 线程押在 avformat 里，正是「换片沙漏」的来源。
+    std::lock_guard<std::mutex> lk(m_probeMtx);
+    m_probePath.clear();
+    ++m_probeReqGen;
+    m_probeGen = m_probeReqGen;
+    m_subReady = true;                   // 没有待探测的东西了
+}
+
+void Player::SubProbeProc() {
+    for (;;) {
+        std::wstring path;
+        uint64_t gen = 0;
+        {
+            std::unique_lock<std::mutex> lk(m_probeMtx);
+            m_probeCv.wait(lk, [&] { return m_probeQuit || m_probeReqGen != m_probeDoneGen; });
+            if (m_probeQuit) return;
+            gen = m_probeReqGen;
+            m_probeDoneGen = gen;
+            path = m_probePath;
+        }
+        if (path.empty()) continue;
+        DoSubProbe(path, gen);
+    }
+}
+
+void Player::DoSubProbe(const std::wstring& path, uint64_t gen) {
+    m_probeCurGen = gen;
+    if (m_probeGen.load() != gen) return;      // 还没开始就被顶掉
+    const std::string u8 = WideToUtf8(path);
+    // 中断回调必须在 open 之前就挂在 context 上（open 自己会读 IO，正是最慢的那段），
+    // 所以先 alloc_context 再交给 open_input —— 它接受"带参数的 context"。
+    AVFormatContext* fmt = avformat_alloc_context();
+    if (!fmt) { if (m_probeGen.load() == gen) m_subReady = true; return; }
+    fmt->interrupt_callback.callback = &Player::ProbeInterrupt;
+    fmt->interrupt_callback.opaque = this;
+    if (avformat_open_input(&fmt, u8.c_str(), nullptr, nullptr) < 0) {
+        avformat_close_input(&fmt);
+        if (m_probeGen.load() == gen) m_subReady = true;   // 探不动也算"探完"
+        return;
+    }
+    // 分析上限压小：这里只要认出字幕轨，不需要为它读几 MB 码流（4K 片上那一步能吃掉半秒）。
+    fmt->probesize = 256 * 1024;
+    fmt->max_analyze_duration = AV_TIME_BASE / 4;
+    const int r = avformat_find_stream_info(fmt, nullptr);
+    if (r < 0 || m_probeGen.load() != gen) {
+        avformat_close_input(&fmt);
+        if (m_probeGen.load() == gen) m_subReady = true;
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> rl(m_subReadMtx);
+        if (m_probeGen.load() != gen) {    // 拿锁之前刚被换片作废：这份上下文直接扔掉
+            avformat_close_input(&fmt);
+            m_subReady = true;
+            return;
+        }
+        if (m_sfmt) avformat_close_input(&m_sfmt);
+        m_sfmt = fmt;
+        EnumSubStreams();
+    }
+    if (m_probeGen.load() == gen) m_subReady = true;
 }
 
 // m_subReadMtx 是「容器读取权」，非递归。所以凡是已经拿着它的人，只能调下面这对
@@ -269,7 +385,7 @@ bool Player::PreInit(Gfx* gfx) {
     return m_mpv.Init(m_gfx, m_gfx->Hwnd(), WM_APP_MPV_FRAME);
 }
 
-bool Player::Open(const std::wstring& path, Gfx* gfx, Audio* audio) {
+bool Player::Open(const std::wstring& path, Gfx* gfx, Audio* audio, double start) {
     Close();
     m_path = path;
     m_gfx = gfx;
@@ -279,21 +395,14 @@ bool Player::Open(const std::wstring& path, Gfx* gfx, Audio* audio) {
         if (!m_mpv.Init(m_gfx, m_gfx->Hwnd(), WM_APP_MPV_FRAME)) return false;
     }
 
-    // 字幕单独开一份解封装（只用来读字幕包），和画面/跳位器互不相干。
-    // 分析上限压小：这里只要认出字幕轨，不需要为它读几 MB 码流（4K 片上那一步能吃掉半秒）。
-    std::string u8 = WideToUtf8(path);
-    if (avformat_open_input(&m_sfmt, u8.c_str(), nullptr, nullptr) >= 0) {
-        m_sfmt->probesize = 256 * 1024;
-        m_sfmt->max_analyze_duration = AV_TIME_BASE / 4;
-        if (avformat_find_stream_info(m_sfmt, nullptr) < 0) { avformat_close_input(&m_sfmt); }
-        else EnumSubStreams();
-    } else {
-        m_sfmt = nullptr;
-    }
+    // 字幕探测挪到后台（原来在本线程跑 avformat_open_input + find_stream_info，
+    // 大 mkv / 慢盘能钉住 UI 一到两秒：不重绘 + 系统沙漏）。开片当场只清空轨道列表，
+    // 探完由 SubStreamsReady() 通知 App，自动补挂第一条内嵌轨。
+    StartSubProbe(path);
 
     MakeHwDevice();   // 失败只是跳位器不可用，mpv 那条路照走
 
-    if (!m_mpv.Open(path)) { Close(); return false; }
+    if (!m_mpv.Open(path, start)) { Close(); return false; }
 
     // 【不许把「宽高还没到」当成「打不开」】
     // loadfile 是异步的，而大 mkv 开容器 + 建解码器要一两秒。以前在这里 Sleep 轮询宽高、
@@ -323,6 +432,10 @@ bool Player::Open(const std::wstring& path, Gfx* gfx, Audio* audio) {
     m_mpv.SetSpeed(1.0);
     m_mpv.SetPaused(false);
     m_mpv.SetLoop(m_loop.load());   // 换片后 loop-file 要重新套：否则第二部片开始就不再循环
+    // 播放头：新片一进来就停在它的起点（续播点或 0），而且**走不了**——因为还没看见画面。
+    // 这不是谁去清零：m_lastFrameAt 还是上一片的（甚至 0），"距上一帧"远超三帧，
+    // Clock() 自然返回基准不动。第一帧真上屏时 OnFrameShown 才把它带起来。
+    SetClock(start);
     m_open = true;
     return true;
 }
@@ -370,12 +483,20 @@ void Player::Close() {
     m_subSel = -1;
     m_scrubWant = -1.0;
     m_scrubSent = -1.0;
+    StopSubProbe();      // 探测线程先收：它随时可能在写 m_sfmt / m_subStreams
     JumperClose();
 
-    CloseSubCodec();
-    m_subStreams.clear();
-    if (m_sfmt) avformat_close_input(&m_sfmt);
-    if (m_hwDev) av_buffer_unref(&m_hwDev);
+    {
+        std::lock_guard<std::mutex> rl(m_subReadMtx);
+        CloseSubCodecLocked();
+        m_subStreams.clear();
+        if (m_sfmt) avformat_close_input(&m_sfmt);
+    }
+    m_subReady = true;
+    // 注意：m_hwDev 故意不在这里释放。它只是「指向 Gfx 那张 D3D11 设备的 AVHWDeviceContext」，
+    // 换片时重建它要重新跑一遍 av_hwdevice_ctx_init（几十到几百毫秒，全在 UI 线程上），
+    // 频繁按 A/Z 时这段就是开片延迟的一部分。设备本身归 Gfx，Player 活着它就活着。
+    // 真正的释放在 ~Player 里。
     m_mpv.Close();
 
     {
@@ -392,16 +513,57 @@ void Player::Close() {
     m_scrubbing = false;
     m_hasAudio = false;
     m_subCursor = -1e18;
+    // 播放头归零：没有片就没有位置。m_lastFrameAt 也一起作废（"从没见过画面"），
+    // 所以之后的 Clock() 一律返回 0，直到下一部片真的画出第一帧。
+    SetClock(0.0);
+    m_lastFrameAt = 0.0;
 }
 
-// ── 时钟 / 跳转 ──────────────────────────────────────────────────────────
+// ── 播放头 / 时钟 ────────────────────────────────────────────────────────
+// 【播放头有双眼】它只认一样东西：**真上屏的那一帧**。
+//
+//   - 每上一帧 → OnFrameShown(pts)：基准挪到这一帧、记下"刚刚看见画面"的时刻；
+//   - 播放中、且上一帧就在眼前 → 按"基准 + 真实经过时间"往前外推两帧之间的空隙；
+//   - 只要超过约三帧没有新画面 → **停在最后看见的那一格**。谁逼都不走。
+//     画面卡住（缓冲/解码慢/拖动没落地/换片没到）时，进度条跟着停，不再自己往前跑。
+//
+// 于是"播放/暂停"只剩意图，真正走不走由画面决定；换片、起播、seek 落地、
+// 循环回绕全都不需要任何标志位去"归零"或"起步"——没有画面，它本来就走不了。
+double Player::ClockLocked() const {
+    if (m_paused.load() || m_scrubbing.load()) return m_clockPts;   // 意图就是停
+    const double now = NowSeconds();
+    const double fps = m_fps.load() > 1.0 ? m_fps.load() : 25.0;
+    const double frameDur = 1.0 / fps;
+    const double idle = now - m_lastFrameAt;      // 距上一次真看见画面多久
+    // 三帧的空隙就是正常播放的间隔；超过它 = 画面没在动，播放头不许自己走。
+    // 下限 1 秒：低帧率的片（幻灯片、1fps 监控）不能被误判成"卡住"。
+    if (idle > (std::max)(1.0, frameDur * 3.0)) return m_clockPts;
+    const double r = m_speed.load() > 0.01 ? m_speed.load() : 1.0;
+    return m_clockPts + (now - m_clockAt) * r;
+}
+
 double Player::Clock() const {
     if (!m_open.load() && m_vW == 0) return 0.0;
-    // 拖动中 / 松手后还没落地：位置就报光标（松手那一格）。落地后归 mpv 的 time-pos。
-    if (m_preview.load()) return m_previewPts.load();
-    const double w = m_waitMpv.load();
-    if (w >= 0.0) return w;
-    return m_mpv.TimePos();
+    std::lock_guard<std::mutex> lk(m_clockMtx);
+    return ClockLocked();
+}
+
+// 一帧真上屏了。pts 是这一帧的时间（mpv 的 time-pos 就是"当前显示帧"的时间）。
+// pts <= 0 说明 mpv 还没报位置（刚 loadfile / 刚 Close 过）：只把"看见画面"的时刻刷新，
+// 基准不动——续播 300 秒时不能因为一个 0 就把播放头拽回片头。
+void Player::OnFrameShown(double pts) {
+    const double now = NowSeconds();
+    std::lock_guard<std::mutex> lk(m_clockMtx);
+    if (pts > 0.0) m_clockPts = pts;
+    m_clockAt = now;
+    m_lastFrameAt = now;
+}
+
+void Player::SetClock(double sec) {
+    std::lock_guard<std::mutex> lk(m_clockMtx);
+    m_clockPts = sec < 0.0 ? 0.0 : sec;
+    m_clockAt = NowSeconds();
+    // m_lastFrameAt 故意不动：新位置那一帧还没上屏，播放头就该停在这里等着
 }
 
 void Player::SetPaused(bool v) {
@@ -427,6 +589,7 @@ void Player::Seek(double sec) {
     m_scrubSent = -1.0;
     m_waitMpv = sec;
     m_waitDeadline = NowSeconds() + 3.0;
+    SetClock(sec);          // 播放头当场落到目标：进度条立刻响应，不等 mpv 落地
     PumpScrubSeek();
     RefillSubtitles(sec);
 }
@@ -439,6 +602,7 @@ void Player::SeekRelative(double d) {
 }
 
 void Player::SetSpeed(double s) {
+    SetClock(Clock());   // 换速率前先把当前位置固化：否则基准还是旧的，位置会跳一下
     m_speed = s;
     m_mpv.SetSpeed(s);
 }
@@ -478,6 +642,7 @@ void Player::Scrub(double sec) {
     m_preview = true;
     m_scrubWant = sec;
     m_lastScrubMove = NowSeconds();
+    SetClock(sec);       // 拖到哪儿播放头就在哪儿；拖动中 m_scrubbing 让它一律不外推
     PumpScrubSeek();
 }
 
@@ -505,10 +670,12 @@ void Player::EndScrub(double sec) {
     PumpScrubSeek();
     m_waitMpv = sec;
     m_waitDeadline = NowSeconds() + 3.0;
+    SetClock(sec);                     // 松手：播放头停在松手那一格
     // 直接调 mpv，不走 SetPaused：SetPaused 会清掉 m_scrubWant/m_waitMpv，
     // 松手这一记 seek 就丢了（进度条跳回旧位置、画面也不去目标）。
     if (!m_scrubWasPaused) m_mpv.SetPaused(false);
     m_paused = m_scrubWasPaused;
+    // 松手后不"起步"：播放头等在松手那一格，等 mpv 把那一帧真画出来，它才继续走。
     RefillSubtitles(sec);
 }
 
@@ -521,6 +688,13 @@ bool Player::RenderMpv() {
     PumpScrubSeek();
 
     const bool drew = m_mpv.Render();
+    // 这一帧真上屏了 → 播放头挪到它的时间上（这就是它唯一的信息来源）。
+    // 没有 drew 的那一轮，播放头什么都不会发生：它看不见画面，就走不了。
+    //
+    // 拖动中不读这一帧的时间：此刻播放头锁在光标上（ClockLocked 的 m_scrubbing 分支），
+    // 这一格时间没人要；而 TimePos 要问 mpv core 要答案，拖动时 core 正在做精确 seek，
+    // 每帧问一次就变成「一帧能画、一帧等回话」——拖动观感会一半丝滑一半卡。
+    if (drew && !Scrubbing()) OnFrameShown(m_mpv.TimePos());
 
     const double want = m_waitMpv.load();
     if (want >= 0.0) {
@@ -540,6 +714,7 @@ bool Player::RenderMpv() {
 bool Player::PollFrame(VidFrameInfo& out) {
     (void)out;
     if (!m_open.load() || m_vW <= 0) return false;
+    // 字幕只跟播放头：播放头到点，那一句就出来（它自己不会被 mpv 的 time-pos 牵着走）。
     PumpSubs(Clock());
     return false;
 }
@@ -626,6 +801,12 @@ bool Player::JumperOpen() {
 
     std::string u8 = WideToUtf8(m_path);
     if (avformat_open_input(&m_jfmt, u8.c_str(), nullptr, nullptr) < 0) { m_jfmt = nullptr; return false; }
+    // 这里跑在 UI 线程（悬停/拖动进度条会走到 PreviewJump）：分析上限必须压住。
+    // 默认 find_stream_info 会为"认清流"读好几 MB / 好几秒码流，4K 大 mkv 上就是一次
+    // 一两百毫秒的 UI 停顿——鼠标一动就拖一下，看起来就是"沙漏闪一下"。
+    // 跳位只要视频流的尺寸/时间基，不需要完整分析，压到和字幕探测同一档。
+    m_jfmt->probesize = 256 * 1024;
+    m_jfmt->max_analyze_duration = AV_TIME_BASE / 4;
     if (avformat_find_stream_info(m_jfmt, nullptr) < 0) { avformat_close_input(&m_jfmt); return false; }
     m_jIdx = av_find_best_stream(m_jfmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
     if (m_jIdx < 0) { avformat_close_input(&m_jfmt); return false; }

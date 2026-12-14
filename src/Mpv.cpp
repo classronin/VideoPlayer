@@ -66,7 +66,10 @@ bool Mpv::Init(Gfx* gfx, HWND hwnd, UINT msg) {
     mpv_set_option_string(m_mpv, "osd-level", "0");
     mpv_set_option_string(m_mpv, "keep-open", "yes");   // 播完停住，不卸载（eof-reached 可查）
     mpv_set_option_string(m_mpv, "video-timing-offset", "0");   // 别把 UI 线程堵在 render 里
-    mpv_set_option_string(m_mpv, "cache", "yes");
+    // cache=auto（mpv 默认）：本地文件直读，不起缓存线程。之前写死 yes，本地片也要先过一遍
+    // 流缓存，起播白白多等一截（用户看到的就是「打开后黑底不到一秒才出画面」）。
+    // 网络/流式路径仍由 auto 自己判断，不用我们插手。
+    mpv_set_option_string(m_mpv, "cache", "auto");
     mpv_set_option_string(m_mpv, "demuxer-max-bytes", "512MiB");
     mpv_set_option_string(m_mpv, "demuxer-max-back-bytes", "256MiB");
     mpv_set_option_string(m_mpv, "demuxer-readahead-secs", "60");
@@ -143,9 +146,11 @@ void Mpv::EventProc() {
             auto* pc = (mpv_event_property*)e->data;
             if (!pc || !pc->name) break;
             if (strcmp(pc->name, "time-pos") == 0) {
-                // data 为空 = 这一刻没有位置（文件关掉/还在开），归零免得进度条乱跳
+                // 只有「真的有值」才更新。mpv 在某些时刻会发"这一刻没有位置"，
+                // 以前这里 else 就 m_tp = 0.0：**一次不可用就永久归零**，下一次有效通知
+                // 如果因为"值没变化"没发，播放头就永远停在 0（画面在走、进度条不走）。
+                // 位置这种东西，"不知道"必须保留上一次的已知值，而不是当成 0 秒。
                 if (pc->format == MPV_FORMAT_DOUBLE && pc->data) m_tp = *(double*)pc->data;
-                else m_tp = 0.0;
             } else if (strcmp(pc->name, "pause") == 0) {
                 if (pc->format == MPV_FORMAT_FLAG && pc->data) m_pause = (*(int*)pc->data) != 0;
             } else if (strcmp(pc->name, "eof-reached") == 0) {
@@ -274,7 +279,7 @@ bool Mpv::Snapshot() {
     return true;
 }
 
-bool Mpv::Open(const std::wstring& path) {
+bool Mpv::Open(const std::wstring& path, double start) {
     if (!m_mpv) return false;
     m_loaded = false;
     m_eof = false;
@@ -284,7 +289,11 @@ bool Mpv::Open(const std::wstring& path) {
     std::string u8 = U8(path);
     // 异步：同步 loadfile 会一直等到 file-loaded 才返回，等于把 UI 线程钉在开片上。
     // 元数据到达由事件线程记下来，调用方轮询 Width()/Duration() 就行。
-    const char* cmd[] = { "loadfile", u8.c_str(), "replace", nullptr };
+    // start（续播）：走 loadfile 的 per-file 选项，见 Mpv.h 的说明。
+    char startOpt[64] = "";
+    if (start > 0.0) snprintf(startOpt, sizeof(startOpt), "start=%.3f", start);
+    const char* cmd[] = { "loadfile", u8.c_str(), "replace", "-1",
+                          startOpt[0] ? startOpt : nullptr, nullptr };
     int r = mpv_command_async(m_mpv, 0, cmd);
     if (r < 0) { Err(mpv_error_string(r)); return false; }
     return true;
@@ -307,7 +316,20 @@ void Mpv::Close() {
 
 double Mpv::Duration() const { return m_dur.load(); }
 
-double Mpv::TimePos() const { return m_tp.load(); }
+// 同步问一次 time-pos，观察缓存只做后备。
+//
+// 【为什么不能只靠观察】观察值是"变化才推"的缓存，而且 mpv 在"这一刻没有位置"时
+// 会推一个 NULL——缓存可能停在 0 或者停在很久以前的值。播放头的帧时间是**每一帧
+// 都要的硬事实**，不能建在这种"可能没推"的信号上。同步读一次是微秒级，
+// 而且这是 mpv 官方推荐的读当前播放位置的方式（client.h: mpv_get_property）。
+double Mpv::TimePos() const {
+    if (m_mpv) {
+        double v = -1.0;
+        if (mpv_get_property(m_mpv, "time-pos", MPV_FORMAT_DOUBLE, &v) >= 0 && v >= 0.0)
+            m_tp = v;   // 顺手刷新缓存（观察线程与渲染线程都只存一个 double）
+    }
+    return m_tp.load();
+}
 
 bool Mpv::Paused() const { return m_pause.load(); }
 

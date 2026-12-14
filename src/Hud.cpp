@@ -1,9 +1,12 @@
 #include "Hud.h"
 #include "Render2D.h"
 #include "Util.h"
+#include "ClassRonin_QRData.h"
 
+#include <algorithm>
 #include <cmath>
 #include <string>
+#include <vector>
 
 static const wchar_t* kIconFace = L"Segoe MDL2 Assets";
 
@@ -294,56 +297,138 @@ void Hud::DrawHelp(float w, float h, float dpi) {
     const int nL = (int)(sizeof(kLeft) / sizeof(kLeft[0]));
     const int nR = (int)(sizeof(kRight) / sizeof(kRight[0]));
 
-    const int titleSize = int(std::lround(14.0f * dpi));
-    const int textSize  = int(std::lround(13.0f * dpi));
-    const int keySize   = int(std::lround(13.0f * dpi));
-    const float pad     = 20.0f * dpi;
-    const float rowH    = 24.0f * dpi;
-    const float gap     = 28.0f * dpi;
     const int rows      = nL > nR ? nL : nR;
 
-    // 键名与说明的间距：固定 98·dpi（= 原来的 78 再放宽 20），列仍然对齐。
-    // 不按 text_width 量：DirectWrite 那边量出来的宽度比实际绘制窄十几个像素，
-    // 用它定列宽，"Alt + HOME" 这种长键就会顶到说明上（截图实测）。
-    const float keyW = 98.0f * dpi;
-
-    // 两列宽按最长描述算，避免中文长句被切
-    auto colW = [&](const Row* t, int n) {
-        float mx = 0;
-        for (int i = 0; i < n; ++i) {
-            float tw = m_r2d->text_width(t[i].desc, textSize);
-            if (tw > mx) mx = tw;
-        }
-        return keyW + mx + 16.0f * dpi;
+    // 布局：左列 200 宽 —— 二维码 200x200 在上，ClassRonin(橙)、请我喝杯咖啡(白) 在下；
+    // 中/右是键位两列。面板水平居中。
+    // 窗口装不下时整体等比缩（字号、行高、列宽、二维码同乘一个系数，下限 0.5），
+    // 否则 1080p 的非最大化窗口会「F1 只在最大化时出现」。
+    struct Geo {
+        int titleSize, textSize, keySize, bSize1, bSize2;
+        float pad, rowH, gap, keyW, colGap, titleH, brandW, bh1, bh2, brandH, contentW, pw, ph, wL, wR;
     };
-    const float wL = colW(kLeft, nL), wR = colW(kRight, nR);
-    const float titleH = 30.0f * dpi;
-    const float pw = pad * 2 + wL + gap + wR;
-    const float ph = pad * 2 + titleH + rows * rowH;
+    // 反推字号：让文字实际宽度贴住目标宽度（ClassRonin 140、请我喝杯咖啡 200）。
+    // GDI 的字宽不严格线性，按比例修两轮就够——别写成解方程。
+    auto fitSize = [&](const wchar_t* s, float target, float d) {
+        int sz = int(std::lround(16.0f * d));
+        for (int i = 0; i < 3; ++i) {
+            const float tw = m_r2d->text_width(s, sz);
+            if (tw <= 1.0f) break;
+            const int ns = int(std::lround(sz * (target / tw)));
+            if (ns == sz) break;
+            sz = ns > 4 ? ns : 4;
+        }
+        return sz;
+    };
+    auto geo = [&](float d) {
+        Geo g{};
+        g.titleSize = int(std::lround(14.0f * d));
+        g.textSize  = int(std::lround(13.0f * d));
+        g.keySize   = int(std::lround(13.0f * d));
+        g.pad    = 20.0f * d;
+        g.rowH   = 24.0f * d;
+        g.gap    = 28.0f * d;
+        // 键名与说明的间距：固定 98·d（= 原来的 78 再放宽 20），列仍然对齐。
+        // 不按 text_width 直接定列宽："Alt + HOME" 这种长键会顶到说明上（实测）。
+        g.keyW   = 98.0f * d;
+        g.colGap = 26.0f * d;        // 品牌列与键位表之间
+        g.titleH = 30.0f * d;
+        g.brandW = std::round(200.0f * d);   // 列宽 = 二维码宽，文字在这 200 里居中
+        g.bSize1 = fitSize(L"ClassRonin", 140.0f * d, d);
+        g.bSize2 = fitSize(L"请我喝杯咖啡", 200.0f * d, d);
+        g.bh1 = (float)m_r2d->text_height(g.bSize1);
+        g.bh2 = (float)m_r2d->text_height(g.bSize2);
+        g.brandH = g.brandW + 10.0f * d + g.bh1 + 6.0f * d + g.bh2;
+        // 两列宽按最长描述算，避免中文长句被切
+        auto colW = [&](const Row* t, int n) {
+            float mx = 0;
+            for (int i = 0; i < n; ++i) {
+                const float tw = m_r2d->text_width(t[i].desc, g.textSize);
+                if (tw > mx) mx = tw;
+            }
+            return g.keyW + mx + 16.0f * d;
+        };
+        g.wL = colW(kLeft, nL);
+        g.wR = colW(kRight, nR);
+        g.contentW = g.brandW + g.colGap + g.wL + g.gap + g.wR;
+        g.pw = g.pad * 2 + g.contentW;
+        const float keysH = rows * g.rowH;
+        g.ph = g.pad * 2 + g.titleH + std::max(keysH, g.brandH);
+        return g;
+    };
 
-    if (pw > w - 20 * dpi || ph > h - 20 * dpi) return;   // 窗口太小就不糊上去
-    const float px = std::round((w - pw) * 0.5f);
-    const float py = std::round((h - ph) * 0.5f);
-
-    m_r2d->rrect(Rect{ px, py, pw, ph }, 8.0f * dpi, Color{ 12, 12, 12, 232 });
-    m_r2d->rring(Rect{ px, py, pw, ph }, 8.0f * dpi, std::max(1.0f, dpi), Color{ 255, 255, 255, 34 });
-
-    TextAt(px + pad, py + pad - 2 * dpi, L"快捷信息", titleSize, Fg());
-    {
-        const wchar_t* hint = L"F1 / Esc 关闭";
-        const float tw = m_r2d->text_width(hint, int(std::lround(11.0f * dpi)));
-        TextAt(px + pw - pad - tw, py + pad + 2 * dpi, hint, int(std::lround(11.0f * dpi)), Dim());
+    // 求能装下的 d。结果按 (w,h,dpi) 记住：窗口不动时每帧不再试算。
+    static float cw = -1.0f, ch = -1.0f, cdpi = -1.0f, cd = 1.0f;
+    float d = dpi;
+    if (cw == w && ch == h && cdpi == dpi) {
+        d = cd;
+    } else {
+        for (int i = 0; i < 6; ++i) {
+            const Geo t = geo(d);
+            const float aw = w - 40.0f * d, ah = h - 40.0f * d;
+            if (aw <= 1.0f || ah <= 1.0f) break;
+            const float s = std::min(1.0f, std::min(aw / t.pw, ah / t.ph));
+            if (s > 0.995f) break;
+            const float nd = std::max(0.5f * dpi, d * s);
+            if (nd > 0.995f * d) break;          // 已到下限
+            d = nd;
+        }
+        cw = w; ch = h; cdpi = dpi; cd = d;
     }
 
-    auto drawCol = [&](const Row* t, int n, float x, float y0, float width) {
+    const Geo g = geo(d);
+    if (g.pw > w - 20.0f * d || g.ph > h - 20.0f * d) return;   // 极端小窗（缩到 0.5 仍装不下）
+    const float px = std::round((w - g.pw) * 0.5f);             // 水平居中
+    const float py = std::round((h - g.ph) * 0.5f);
+
+    m_r2d->rrect(Rect{ px, py, g.pw, g.ph }, 8.0f * d, Color{ 12, 12, 12, 232 });
+    m_r2d->rring(Rect{ px, py, g.pw, g.ph }, 8.0f * d, std::max(1.0f, d), Color{ 255, 255, 255, 34 });
+
+    TextAt(px + g.pad, py + g.pad - 2 * d, L"快捷信息", g.titleSize, Fg());
+    {
+        const int hs = int(std::lround(11.0f * d));
+        const wchar_t* hint = L"F1 / Esc 关闭";
+        const float tw = m_r2d->text_width(hint, hs);
+        TextAt(px + g.pw - g.pad - tw, py + g.pad + 2 * d, hint, hs, Dim());
+    }
+
+    auto drawCol = [&](const Row* t, int n, float x, float y0_, float width) {
         for (int i = 0; i < n; ++i) {
-            const float y = y0 + i * rowH;
-            TextAt(x, y, t[i].key, keySize, Accent());
-            TextAt(x + keyW, y, t[i].desc, textSize, Fg());
+            const float y = y0_ + i * g.rowH;
+            TextAt(x, y, t[i].key, g.keySize, Accent());
+            TextAt(x + g.keyW, y, t[i].desc, g.textSize, Fg());
         }
         (void)width;
     };
-    const float y0 = py + pad + titleH;
-    drawCol(kLeft, nL, px + pad, y0, wL);
-    drawCol(kRight, nR, px + pad + wL + gap, y0, wR);
+    const float y0 = py + g.pad + g.titleH;
+
+    // ---- 左列：二维码 → ClassRonin(橙) → 请我喝杯咖啡(白)，全部居中在这 200 宽里 ----
+    {
+        const float bx = px + g.pad;
+        // 二维码只在第一次解 RLE，之后一直是同一块 BGRA 缓冲；token 固定，
+        // Render2D 里按 token 跳过重复上传（一帧一次绘制，不重复转纹理）。
+        static std::vector<uint8_t> s_qr;
+        if (s_qr.empty())
+            ClassRonin::QRCode::Decode(s_qr, ClassRonin::QRCode::PixelFormat::Bgra32);
+        if (!s_qr.empty())
+            m_r2d->image(Rect{ bx, y0, g.brandW, g.brandW }, s_qr.data(),
+                         ClassRonin::QRCode::Width, ClassRonin::QRCode::Height,
+                         Color{}, 0, 0, 0, 0, 0x51520001ULL);
+
+        float by = y0 + g.brandW + 10.0f * d;
+        {
+            const float tw = m_r2d->text_width(L"ClassRonin", g.bSize1);
+            TextAt(bx + (g.brandW - tw) * 0.5f, by, L"ClassRonin", g.bSize1, Accent());
+            by += g.bh1 + 6.0f * d;
+        }
+        {
+            const float tw = m_r2d->text_width(L"请我喝杯咖啡", g.bSize2);
+            TextAt(bx + (g.brandW - tw) * 0.5f, by, L"请我喝杯咖啡", g.bSize2, Fg());
+        }
+    }
+
+    // ---- 中/右：键位两列 ----
+    const float kx = px + g.pad + g.brandW + g.colGap;
+    drawCol(kLeft, nL, kx, y0, g.wL);
+    drawCol(kRight, nR, kx + g.wL + g.gap, y0, g.wR);
 }

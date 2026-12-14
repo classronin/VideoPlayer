@@ -39,7 +39,9 @@ public:
     // 启动就把 mpv 建起来：一是让「引擎起不来」在开片之前就暴露，二是 ini 里的
     // 静音/循环这类状态从第一秒就能套到一个活着的 handle 上（懒加载时代这些调用都成了空转）。
     bool PreInit(Gfx* gfx);
-    bool Open(const std::wstring& path, Gfx* gfx, Audio* audio);
+    // start：续播位置（秒，0 = 从头）。交给 mpv 的 loadfile 作为 per-file 选项，
+    // 不是"开完再 seek"——后者第一帧必然是 0 秒那一格，用户会看见一次跳。
+    bool Open(const std::wstring& path, Gfx* gfx, Audio* audio, double start = 0.0);
     void Close();
     void SetCacheMB(int mb);
     void SetCachePx(int px);
@@ -52,7 +54,18 @@ public:
     int Width() const { return m_vW; }
     int Height() const { return m_vH; }
 
-    double Clock() const;                  // 预览中给预览位置，否则给 mpv 的 time-pos
+    // 播放头（playhead）：位置的**唯一权威**。它有双眼——只认"真上屏的那一帧"。
+    //
+    //   每上一帧 → OnFrameShown(pts)：基准挪到这一帧 + 刷新"刚看见画面"的时刻；
+    //   播放中且上一帧就在眼前 → 按"基准 + 真实经过时间"补两帧之间的空隙；
+    //   超过约三帧没有新画面 → 停在最后看见的那一格，谁逼都不走。
+    //
+    // 【为什么不是直接回读 mpv 的 time-pos】旧版每帧问 mpv：换片那一刻它报旧片的数，
+    // 或者报 0 之前有一段空档，进度条就跟着说假话；拖动时又要靠 m_previewPts 截在前面。
+    // 三个来源挤在一个返回值里，谁也没错，合起来一定错。
+    // 现在只有一个来源：画面。播放/暂停只表达意图，真正走不走由画面决定 ——
+    // 换片、起播、seek 落地、循环回绕都不需要任何标志去"归零"或"起步"。
+    double Clock() const;
     void Scrub(double sec);                // 拖动预览：只动跳位器与仓，不碰 mpv
     void EndScrub(double sec);             // 松手：mpv 精确跳一次，落地后画面交回 mpv
     bool PreviewJump(double sec);
@@ -117,7 +130,11 @@ public:
         long long startMs = 0, durMs = 0;
         std::string line;
     };
-    const std::vector<SubStreamInfo>& SubStreams() const { return m_subStreams; }
+    // 内嵌字幕轨在**后台**探测（见 SubProbeProc）：Open 不再等 avformat 探完才返回。
+    // SubStreamsReady() 是给 App 的信号：false = 还在探，true = 探完了（不论有没有轨）。
+    // SubStreams() 返回拷贝——后台线程随时可能写它。
+    bool SubStreamsReady() const { return m_subReady.load(); }
+    std::vector<SubStreamInfo> SubStreams() const;
     int  SubSel() const { return m_subSel.load(); }
     std::string SubHeader();
     void SetSubStream(int i);
@@ -128,6 +145,13 @@ public:
 
 private:
     void EnumSubStreams();
+    // ── 字幕探测线程：把 Open 里的 avformat_open_input + find_stream_info 挪出 UI 线程 ──
+    // 换片那一刻这两个函数在慢盘/大 mkv 上要吃一两秒，UI 线程被钉住 = 画面不刷新 + 系统沙漏。
+    void StartSubProbe(const std::wstring& path);
+    void StopSubProbe();                       // 只作废在跑的探测，不 join（UI 线程不等它）
+    void SubProbeProc();                       // 常驻线程：等请求 → 探测
+    void DoSubProbe(const std::wstring& path, uint64_t gen);
+    static int ProbeInterrupt(void* o);
     // 带 Locked 的两个：调用方必须已经持有 m_subReadMtx（它是非递归锁，不能再自己拿一遍）
     bool OpenSubCodecLocked(int i);
     void CloseSubCodecLocked();
@@ -138,6 +162,11 @@ private:
     void SubReseek(double sec);         // 摆到 sec-12s（字幕是事件，得补上跨关键帧的那句）
     bool MakeHwDevice();
     bool PutScaledFrame(AVFrame* f, double pts);
+
+    // ── 播放头 ─────────────────────────────────────────────────────────────
+    double ClockLocked() const;        // 调用方必须已持 m_clockMtx
+    void   SetClock(double sec);       // 把基准挪到 sec（同时作废"看见画面"的时刻：等新帧）
+    void   OnFrameShown(double pts);   // 一帧真上屏：播放头挪过去，并刷新"看见画面"的时刻
     void SetCurrent(const GpuFrame* f, double pts);
     void DropCurrent();
     void CacheSize(int sw, int sh, int& tw, int& th) const;
@@ -168,7 +197,19 @@ private:
     std::atomic<int> m_subSel{ -1 };
     AVCodecContext* m_sctx = nullptr;          // 只由 m_subReadMtx 持有者使用
     std::mutex m_subMtx;                       // 队列/头/计数
-    std::mutex m_subReadMtx;                   // m_sfmt + m_sctx 的读取权
+    mutable std::mutex m_subReadMtx;           // m_sfmt + m_sctx + m_subStreams 的读取权
+    // 字幕探测：常驻线程 + 请求代号。换片只推进代号（在跑的任务立刻判废），
+    // UI 线程绝不 join —— 上一版每次 Start 都 join 上一个，频繁开关就卡成沙漏。
+    std::thread m_probeThread;
+    std::mutex m_probeMtx;
+    std::condition_variable m_probeCv;
+    std::wstring m_probePath;
+    uint64_t m_probeReqGen = 0;                 // 已发出的请求代号（m_probeMtx）
+    uint64_t m_probeDoneGen = 0;                // 工作线程处理过的代号（m_probeMtx）
+    std::atomic<uint64_t> m_probeGen{ 0 };      // 最新有效代号：中断回调据此作废旧任务
+    std::atomic<uint64_t> m_probeCurGen{ 0 };   // 正在跑的代号
+    bool m_probeQuit = false;                   // m_probeMtx
+    std::atomic<bool> m_subReady{ true };       // 探测完成（含"探完发现没字幕轨"）
     std::deque<SubChunk> m_subQ;
     std::atomic<int> m_subQn{ 0 };
     std::atomic<int> m_subRefill{ 0 };
@@ -197,6 +238,13 @@ private:
     std::atomic<double> m_speed{ 1.0 };
     std::atomic<bool> m_paused{ false };
     std::atomic<bool> m_loop{ false };
+
+    // 播放头的本体：基准位置 + 设基准的真实时刻 + **上一次真看见画面的时刻**。
+    // 播放/暂停只表达意图；真正走不走由 m_lastFrameAt 决定（三帧没有新画面就停住）。
+    mutable std::mutex m_clockMtx;
+    double m_clockPts = 0.0;      // 基准位置（秒）
+    double m_clockAt  = 0.0;      // 设基准那一刻的 NowSeconds()
+    double m_lastFrameAt = 0.0;   // 上一帧真上屏的时刻（0 = 从没见过画面）
 
     // 帧仓
     FrameStore m_store;

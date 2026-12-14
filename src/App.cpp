@@ -38,7 +38,10 @@ static std::wstring FindSidecarSub(const std::wstring& media) {
     const std::wstring stem = StemOf(media);
     if (dir.empty() || stem.empty()) return {};
     WIN32_FIND_DATAW fd{};
-    HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+    // 只列「以片名开头」的那些：外挂字幕的名字必然以片名打头（同名、片名.zh、片名_1）。
+    // 以前扫整个目录（"*"），收藏目录几千个文件时这一步要遍历一遍才轮到换片；
+    // 现在 FindFirstFile 自己就按前缀过滤，主目录再大也只回几条。
+    HANDLE h = FindFirstFileW((dir + L"\\" + stem + L"*").c_str(), &fd);
     if (h == INVALID_HANDLE_VALUE) return {};
     std::wstring best;
     int bestPrio = 0;
@@ -161,16 +164,21 @@ void App::ApplyWindowPlacement() {
     if (m_cfg.fullscreen) ToggleFullscreen();
 }
 
-int App::Run(HINSTANCE hInst, const std::wstring& openPath) {
+int App::Run(HINSTANCE hInst, const std::wstring& openPath, unsigned long long t0) {
+    if (t0 == 0) t0 = GetTickCount64();
+    m_t0 = t0;   // 渲染线程也要这个零点（记 ms_video：mpv 第一格真上屏的时刻）
+    auto msSince = [t0] { return (int)(GetTickCount64() - t0); };
     EnableDpiAwareness();
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 
     m_cfg.Load();
+    m_db.Open();   // 打不开就降级（什么也不记），不能因此让程序起不来
     if (!CreateMainWindow(hInst)) return 1;
     if (!m_gfx.Init(m_hwnd)) {
         MessageBoxW(m_hwnd, L"D3D11 初始化失败", L"VideoPlayer", MB_ICONERROR);
         return 1;
     }
+    if (m_cfg.diagStartup) m_cfg.msGfx = msSince();
     m_audio.Init();
     m_dpi = (float)GetDpiForWindow(m_hwnd);
 
@@ -208,22 +216,33 @@ int App::Run(HINSTANCE hInst, const std::wstring& openPath) {
         MessageBoxW(m_hwnd, msg.c_str(), L"VideoPlayer", MB_ICONERROR);
         return 1;
     }
+    if (m_cfg.diagStartup) m_cfg.msMpv = msSince();
+
+    // 双击视频文件（"打开方式"里选本项目）时，命令行第一个参数就是文件。
+    // 【顺序要紧】必须先发 loadfile、再起渲染线程、最后才显示窗口：
+    // 原来这步在窗口已可见之后，用户看到的就是"窗口先黑着脸站一秒，画面才出现"。
+    // 现在加载和首帧并行，窗口等首帧那一趟（下面 600ms 上限）基本能等到画面。
+    if (!openPath.empty() && GetFileAttributesW(openPath.c_str()) != INVALID_FILE_ATTRIBUTES)
+        OpenPath(openPath);   // 带片启动也保持 1280x720：适配只由手动拖四边/四角触发
 
     StartRender();
 
     // 白闪的根：窗口先显示、首帧后到，客户区中间那一小段露出系统给的空底（白）。
-    // 这里先等渲染线程把第一帧真正 Present 进交换链（~16ms 量级），再显示窗口。
-    // 兜底 200ms：渲染线程异常也别把启动卡死。
-    for (int i = 0; i < 100 && !m_presented; ++i) Sleep(2);
+    // 这里先等渲染线程把第一帧真正 Present 进交换链，再显示窗口。
+    // 上限放到 600ms：有片时这一趟正好等到 mpv 的首帧，窗口一出现就是画面，
+    // 不再"黑底站一秒"；纯启动（没有片）第一帧是 HUD，16ms 量级就到，不耽误。
+    for (int i = 0; i < 300 && !m_presented; ++i) Sleep(2);
+    if (m_cfg.diagStartup) m_cfg.msFirst = msSince();
 
     ApplyWindowPlacement();   // 恢复上次的矩形/最大化，再显示
     SetWindowPos(m_hwnd, nullptr, 0, 0, 0, 0,
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
     SetForegroundWindow(m_hwnd);
+    if (m_cfg.diagStartup) {
+        m_cfg.msTotal = msSince();
+        m_cfg.Save();   // 四个毫秒数写回 ini（[diag] 段），用户看一眼就能定位是哪一段慢
+    }
 
-    // 双击视频文件（"打开方式"里选本项目）时，命令行第一个参数就是文件
-    if (!openPath.empty() && GetFileAttributesW(openPath.c_str()) != INVALID_FILE_ATTRIBUTES)
-        OpenPath(openPath);   // 带片启动也保持 1280x720：适配只由手动拖四边/四角触发
     RegisterOpenWith();
 
     MSG msg{};
@@ -264,6 +283,13 @@ HudLayout App::LayoutForHit() {
     return Hud::Compute((float)m_gfx.Width(), (float)m_gfx.Height(), m_dpi / 96.0f);
 }
 
+double App::OpenFps() const {
+    const double f = m_player.Fps();
+    if (f > 1.0) return f;
+    if (m_curRec.hasMeta && m_curRec.fps > 1.0) return m_curRec.fps;
+    return 0.0;
+}
+
 double App::TimeAtX(float x) {
     HudLayout L = LayoutForHit();
     double dur = m_player.Duration();
@@ -294,7 +320,7 @@ void App::StretchToSpan(double span, float anchorX) {
     if (w <= 0) return;
 
     // 最深保留 10 帧：任何长度的片子都能缩到「一格 = 一帧」
-    const double fps = m_player.Fps() > 1.0 ? m_player.Fps() : 25.0;
+    const double f0 = OpenFps(); const double fps = f0 > 1.0 ? f0 : 25.0;
     const double maxNs = std::clamp(dur * fps / 10.0, 1.0, 100000.0);
     const double minSpan = std::max(dur / maxNs, 1e-3);
 
@@ -770,14 +796,28 @@ void App::RenderLoop() {
                 }
                 m_dirty = true;
             }
-            // 新片首帧到位：视图复位补上，上一片冻住的那一帧放掉（Texture 是自己 AddRef 的）
-            if ((newSize || gotStore) && m_pendingViewReset) {
+            // 新片首帧真出来了才算换片空窗结束：视图复位补上，上一片冻住的那一帧放掉。
+            // 【别用 newSize 当判据】尺寸比首帧早到得多（loadfile 一返回 mpv 就有尺寸），
+            // 那一刻进度条还没被"新片归 0"覆盖住，就会拿新片时长去配旧片的 time-pos。
+            if ((mpvDrew || gotStore) && m_pendingViewReset) {
                 m_pendingViewReset = false;
                 ResetView();
                 ResetTimeline();
             }
             if ((gotStore || mpvDrew) && m_freezeOn) ClearFreeze();
             if (mpvDrew) m_mpvFirst = true;   // 新片第一格真出来了：从此不再用冻帧顶画面
+            // ms_video：mpv 第一格真上屏的时刻（从进程启动算）。ms_first 记的是"交换链里
+            // 有了第一帧"，那一帧可能只是 HUD 空底——用户看到的"打开后干等"就是这两者之差。
+            // 只在第一次启动时记一次（换片不覆盖），要重测就删掉 ini 里这一行。
+            if (mpvDrew && m_cfg.diagStartup && m_cfg.msVideo == 0)
+                m_cfg.msVideo = (int)(GetTickCount64() - m_t0);
+            // 元数据回写：每片只写一次，且等时长与尺寸都到齐再写（半条记录比没有更糟）。
+            // 渲染线程写库（sqlite 串行化 + busy_timeout），一次 UPDATE，发生在首帧之后，不挡起播。
+            if (!m_metaSaved && m_player.Width() > 0 && m_player.Duration() > 0.0) {
+                m_metaSaved = true;
+                m_db.PutMeta(m_player.Path(), m_player.Duration(), m_player.Width(),
+                             m_player.Height(), m_player.Fps());
+            }
             if (!m_player.Eof()) m_finished = false;
             if (m_player.AtEnd() && !m_advancePosted && !m_finished) {
                 m_advancePosted = true;
@@ -903,22 +943,32 @@ void App::RenderLoop() {
 
         HudState st{};
         st.dur = m_player.Duration();
+        // 真实时长还没到（大 mkv 要一两秒）：用库里记过的先画，进度条不会先灰一下再亮回来
+        if (st.dur <= 0.0) st.dur = m_openCacheDur.load();
         st.enabled = m_player.Opened();    // 没有视频源：整个进度板只画成灰的，不接收操作
         double pos = m_player.Clock();
-        // 换片间隙沿用旧片的时间轴：否则进度板会先灰一下再亮回来，比黑闪更扎眼
-        const bool frozen = m_freezeOn || m_freezeMpvOn;
-        if (frozen && (st.dur <= 0.0 || !st.enabled)) {
-            st.dur = m_freezeDur;
-            pos = m_freezePos;
+        // 换片空窗（新片首帧还没到）：进度条一律按「新片」画 —— pos 归 0，长度用库里记过的。
+        //
+        // 【别改回"钉在旧片那一格"】旧版就是那么写的，代价用户当场看到过：
+        // 按 A/Z 那一刻进度条会停在旧片的播放位置，而 `Clock()` 在拖动/悬停预览时返回的是
+        // **光标所在的位置**（m_previewPts / m_waitMpv），不是真实播放位置 —— 于是进度条
+        // 先跳到 50~80%（正好是鼠标刚才停过的地方），再被新片首帧拉回 0。
+        // 冻帧只管画面（`m_freezeMpvOn` 那条路），进度条从按下的那一刻起就该表示"新片、从 0 开始"。
+        // 换片空窗（新片首帧还没到）：长度先用库里记过的（真实时长要等 mpv 报），
+        // 位置**不在这里改** —— 播放头在 Player 那边已经停在新片的起点（0 或续播点）上了。
+        // 曾经这里写死 pos=0.0，那是"外部替播放头走路"：续播时会把起点显示成 0，
+        // 而且掩盖了真正的问题（播放头没有自己的驱动力）。
+        if (m_pendingViewReset) {
+            st.dur = m_openCacheDur.load();   // 新片的缓存时长；第一次看这个文件就是 0（画灰）
             st.enabled = true;
         }
         if (m_dragSeek) pos = TimeAtX(m_hoverX);   // 拖动时进度条跟手，不等解码线程
         if (st.dur > 0) pos = std::clamp(pos, 0.0, st.dur);
         st.pos = pos;
-        st.fps = m_player.Fps();
+        st.fps = OpenFps();
         st.viewStart = m_viewStart;   // 缩放后视窗左端（1 倍时是 0 = 从片头铺起）
         st.viewSpan = ViewSpan();     // 视窗宽度：1 倍 = 全片，>1 倍 = 其中一段
-        st.paused = frozen ? false : m_player.Paused();
+        st.paused = m_pendingViewReset ? false : m_player.Paused();   // 换片空窗不算暂停（没在播也没停住）
         st.loop = m_loop;
         st.muted = m_muted;
         st.hoverBar = m_hoverBar && m_dragSeek;
@@ -969,6 +1019,25 @@ void App::RenderLoop() {
         // 补字幕还没落地：暂停时没有新帧，m_dirty 只会在按 S 那一下亮一次，亮完就没人再画了——
         // 事件晚到半个节拍也看不见。补的这一趟就几十毫秒，这段时间连着刷，落地即停。
         if (m_player.SubRefilling()) m_dirty = true;
+
+        // 内嵌字幕轨是后台探测出来的（Player::StartSubProbe）：探完才知道有没有轨，
+        // 到这里补挂第一条——以前这一步在 Open 里做，代价是开片当场同步等 avformat。
+        if (m_autoSubPending && m_player.SubStreamsReady()) {
+            m_autoSubPending = false;
+            const std::vector<Player::SubStreamInfo> ts = m_player.SubStreams();
+            // 上次在这部片上选过哪条就还选哪条：-2 = 没记录（挂第一条）、-1 = 上次是关的（保持关）、
+            // >=0 = 指定那条（轨没了就退回第一条，总不能因为记录过期就没字幕）
+            int pick = -1;
+            if (m_wantSub == -2) pick = ts.empty() ? -1 : 0;
+            else if (m_wantSub >= 0) pick = (m_wantSub < (int)ts.size()) ? m_wantSub : (ts.empty() ? -1 : 0);
+            if (pick >= 0 && m_r2dReady) {
+                m_player.SetSubStream(pick);
+                const std::string hdr = m_player.SubHeader();   // 内部锁 subMtx，必须在锁外取
+                std::lock_guard<std::mutex> lk(m_subMtx);
+                m_sub.BeginEmbedded(hdr, ts[pick].assScript, (int)m_gfx.Height());
+                m_dirty = true;
+            }
+        }
 
         if (m_r2dReady && !m_hudHidden) m_hud.Draw((float)W, (float)H, st);
         // F1 快捷信息：独立覆盖层，底栏隐藏时也照样显示（是"帮助"，不是进度板的一部分）
@@ -1026,17 +1095,46 @@ void App::OpenPath(const std::wstring& path) {
         m_files.push_back(path);
         idx = (int)m_files.size() - 1;
     }
-    PlayIndex(idx);
+    PlayIndex(idx, /*resume=*/true);   // 用户主动打开：按库里的位置续播
 }
 
-void App::PlayIndex(int idx) {
+// 把当前片的位置写进库。换片前、关窗前各调一次：不靠定时器，也不靠"退出时统一写"——
+// 崩溃/强杀时最后那段位置丢了就丢了，但"正常换片/正常关窗"这两种一定会记住。
+void App::SavePlayPos() {
+    if (!m_db.Ready() || !m_player.Opened()) return;
+    const double pos = m_player.Clock();
+    if (pos > 0.5) m_db.PutPos(m_player.Path(), pos);
+}
+
+void App::PlayIndex(int idx, bool resume) {
     if (idx < 0 || idx >= (int)m_files.size()) return;
     // 重入保护：开片失败的 MessageBoxW 是模态循环，里面的按键会再走一遍
     // StepFile()→PlayIndex()。m_mediaMtx 是非递归锁，同一线程二次加锁会抛
     // std::system_error（C++ 标准 30.4.1.2）→ 没人接 → std::terminate → 进程消失。
     // 这就是"偶发崩"里最典型的一条：换片失败 + 弹窗期间按键。
     if (m_inPlayIndex) return;   // 重入直接丢弃：模态框里连按 Z/A，只算一次换片
+    const unsigned long long tSwap = GetTickCount64();   // 换片耗时（[diag] ms_switch）
     m_inPlayIndex = true;
+
+    // 换片前先把旧片停在哪记住（锁外：PutPos 会碰磁盘，别捏着媒体锁）
+    SavePlayPos();
+
+    // 本次开片的库记录：尺寸/时长缓存、上次位置、字幕轨偏好。读一次就够，之后不再查。
+    m_curRec = MediaRec{};
+    m_metaSaved = false;
+    m_wantSub = -2;
+    m_openCacheDur = 0.0;
+    double startSec = 0.0;   // 续播点：直接当 mpv 的 loadfile start 选项传下去
+    const bool haveRec = m_db.Get(m_files[idx], m_curRec);
+    if (haveRec) {
+        if (m_curRec.hasMeta && m_curRec.dur > 0.0) m_openCacheDur = m_curRec.dur;
+        if (m_curRec.sub != -2) m_wantSub = m_curRec.sub;
+        // 续播的边界：太靠前（<5 秒）等于没看，太靠后（离结尾 <10 秒）不如从头
+        if (resume && m_cfg.resume && m_curRec.pos >= 5.0) {
+            const double d = m_curRec.hasMeta ? m_curRec.dur : 0.0;
+            if (d <= 0.0 || m_curRec.pos < d - 10.0) startSec = m_curRec.pos;
+        }
+    }
 
     bool opened = false;
     {
@@ -1047,8 +1145,6 @@ void App::PlayIndex(int idx) {
         if (m_haveFrame && m_last.tex) {
             m_freeze = m_last;
             m_freeze.tex->AddRef();
-            m_freezeDur = m_player.Duration();
-            m_freezePos = m_player.Clock();
             m_freezeOn = true;
         }
         // mpv 这条路没有仓帧：把当前画面拷成静态快照再 Close。
@@ -1058,11 +1154,7 @@ void App::PlayIndex(int idx) {
             m_player.SnapshotMpv();          // 拷一份静态快照（内部失败就保持空）
             int sw = 0, sh = 0;
             m_player.MpvSnapSize(sw, sh);
-            if (sw > 0 && sh > 0) {
-                m_freezeMpvOn = true;
-                m_freezeDur = m_player.Duration();
-                m_freezePos = m_player.Clock();
-            }
+            if (sw > 0 && sh > 0) m_freezeMpvOn = true;
         }
         m_player.Close();
         m_index = idx;
@@ -1071,13 +1163,17 @@ void App::PlayIndex(int idx) {
         m_haveFrame = false;
         m_last = VidFrameInfo{};
         m_mpvFirst = false;   // 新片：mpv 第一格出来之前先用冻帧顶住画面
+        // 时间轴立刻回全片：不然旧片的缩放窗口还在（m_stretch>1、m_viewStart 指着片中），
+        // 新片 pos=0 会被 clamp 到旧视窗左端——进度条看起来"先快进到一半，再跳回来"。
+        // 画面视图（缩放/平移）仍然等到首帧再 ResetView，避免冻帧被拉伸跳一下。
+        ResetTimeline();
         // 视图复位（缩放/旋转/翻转/进度条拉伸）留到新片首帧再走，
         // 否则冻结帧会被立刻拉回 100%，画面会"跳"一下。
         m_pendingViewReset = true;
 
         m_player.SetCacheMB(m_cfg.cacheMB);   // 帧仓预算与入仓尺寸都要在 Open 之前给
         m_player.SetCachePx(m_cfg.cachePx);
-        if (m_player.Open(m_files[idx], &m_gfx, &m_audio)) {
+        if (m_player.Open(m_files[idx], &m_gfx, &m_audio, startSec)) {
             opened = true;
             m_openWatch = NowSeconds();      // 异步开片：从这里开始计时，10 秒还没尺寸才算失败
             m_openFailReported = false;
@@ -1085,21 +1181,30 @@ void App::PlayIndex(int idx) {
             m_audio.SetMuted(m_muted);
             m_audio.SetPaused(false);
             // 窗口比例锁的基准：视频源宽高比（换片只换基准，不挪窗口——连播时窗口每集跳一下没人受得了）
+            // 真实宽高常常要一两秒才从 mpv 出来；库里记过的就用它先顶上，无边框窗口能当场按比例收，
+            // 不用先按旧片的比例站一会儿再跳。文件换过（size/mtime 不一致）时 hasMeta 为假，不信缓存。
             const int vw = m_player.Width(), vh = m_player.Height();
-            m_aspect = (vw > 0 && vh > 0) ? (double)vw / (double)vh : 0.0;
-            // 换片先卸字幕，再按「同目录同名」自动挂一份；没有外挂就看内嵌轨（mkv），默认挂第一条文本轨
-            std::lock_guard<std::mutex> lk(m_subMtx);
-            m_sub.Unload();
+            if (vw > 0 && vh > 0) m_aspect = (double)vw / (double)vh;
+            else if (m_curRec.hasMeta && m_curRec.w > 0 && m_curRec.h > 0)
+                m_aspect = (double)m_curRec.w / (double)m_curRec.h;
+            else m_aspect = 0.0;
+            // 换片先卸字幕，再按「同目录同名」自动挂一份；没有外挂就看内嵌轨（mkv）。
+            // 内嵌轨现在由 Player 的后台线程探测（Open 不再同步等 avformat），
+            // 所以这里只挂"待自动挂"的标记，探到之后由渲染线程补挂第一条。
+            // 【锁序】SetSubStream 内部先拿 readMtx 再拿 subMtx；这里必须先放掉 subMtx 再调，
+            // 否则遇到探测线程持 readMtx 时就是经典的 AB-BA。
+            {
+                std::lock_guard<std::mutex> lk(m_subMtx);
+                m_sub.Unload();
+            }
             const std::wstring side = FindSidecarSub(m_files[idx]);
+            m_player.SetSubStream(-1);            // 先都关：外挂/内嵌只留一个
             if (!side.empty()) {
-                m_player.SetSubStream(-1);        // 外挂优先，内嵌轨关掉
-                m_sub.Load(side);
-            } else if (!m_player.SubStreams().empty()) {
-                m_player.SetSubStream(0);
-                const auto& t = m_player.SubStreams()[0];
-                m_sub.BeginEmbedded(m_player.SubHeader(), t.assScript, (int)m_gfx.Height());
+                std::lock_guard<std::mutex> lk(m_subMtx);
+                m_sub.Load(side);                 // 外挂字幕不经过 demux 探测，立刻可用
+                m_autoSubPending = false;
             } else {
-                m_player.SetSubStream(-1);
+                m_autoSubPending = true;          // 探到文本字幕轨就自动挂第一条
             }
         } else {
             ClearFreeze();                    // 开失败：不要留一张假画面让人误以为在播
@@ -1111,7 +1216,8 @@ void App::PlayIndex(int idx) {
     // 无边框窗口态：新片比例和窗口对不上就按比例收一次（有边框一律不管，保持原尺寸）
     // 正片尺寸可能要一两秒才从 mpv 出来（大 mkv），到了再适配，不要在打开当场瞎缩。
     if (opened) {
-        if (m_player.Width() > 0 && m_player.Height() > 0) FitWindowToVideo(true);
+        // 比例已知（真实的或库里记的）就当场适配；一点都不知道才等尺寸到了再说
+        if (m_aspect > 0.0) FitWindowToVideo(true);
         else m_pendingFit = true;
     }
 
@@ -1126,26 +1232,35 @@ void App::PlayIndex(int idx) {
 
     // 但重入门要一直关到弹窗关掉为止：否则模态循环里每按一次 Z/A 都会再试一次开片、
     // 再叠一个模态框（实测能叠出一串），关掉一个还有一个。
+    // 换片耗时写进 ini：这是判断"沙漏是不是换片本身造成的"的唯一确定性依据。
+    // 开片是异步的（mpv loadfile 立刻返回），所以这里量到的是"UI 线程被占了多久"，
+    // 正好是鼠标会不会变沙漏的那个量。
+    if (m_cfg.diagStartup) m_cfg.msSwitch = (int)(GetTickCount64() - tSwap);
     m_inPlayIndex = false;
 }
 
 // S：内嵌字幕轨循环 —— 关 → 第 1 条 → 第 2 条 → … → 关。
 // 只有文本轨（srt/ass 家族）会被列出来；PGS 之类位图字幕在 Player::EnumSubStreams 里就被排除。
 void App::CycleSubtitle() {
-    const auto& tracks = m_player.SubStreams();
+    // 拷贝：探测线程/换片随时可能改这份列表（SubStreams 内部已加锁，返回的是快照）
+    const std::vector<Player::SubStreamInfo> tracks = m_player.SubStreams();
     if (tracks.empty()) return;
     int next = m_player.SubSel() + 1;
     if (next >= (int)tracks.size()) next = -1;
 
-    std::lock_guard<std::mutex> lk(m_subMtx);
     if (next < 0) {
-        m_player.SetSubStream(-1);
+        m_player.SetSubStream(-1);            // 锁外调（SetSubStream 自己拿 readMtx）
+        std::lock_guard<std::mutex> lk(m_subMtx);
         m_sub.Unload();
     } else {
         const double cur = m_player.Clock();
         m_player.SetSubStream(next);
-        m_sub.BeginEmbedded(m_player.SubHeader(), tracks[next].assScript,
-                            (int)m_gfx.Height());
+        const std::string hdr = m_player.SubHeader();   // 锁 subMtx，必须在下面那把锁之外取
+        {
+            std::lock_guard<std::mutex> lk(m_subMtx);
+            m_sub.BeginEmbedded(hdr, tracks[next].assScript,
+                                (int)m_gfx.Height());
+        }
         // 换轨会 CloseSubCodec() 清掉解码器与已解包的字幕队列，而 libass 只认「喂进来的事件」：
         // 不补一次，得等到下一句台词才有字幕（实测这片能等好几分钟）。
         // 按当前位置重喂一遍即可回填——位置不变，对用户只是不丢字幕，不是一次跳转。
@@ -1153,11 +1268,20 @@ void App::CycleSubtitle() {
         // 字幕包根本读不到（按 S 没反应、一按播放才出现）。RefillSubtitles 会顺手放开闸门。
         if (!m_player.Eof()) m_player.RefillSubtitles(cur);
     }
+    // 把这个选择记住：下次打开同一部片直接套用（-1 = 关，也是选择，要记）
+    if (m_db.Ready() && m_player.Opened()) m_db.PutSub(m_player.Path(), next);
     m_dirty = true;
 }
 
 void App::StepFile(int delta) {
-    if (m_files.empty()) return;
+    if (m_files.empty()) {
+        // 没有片也能翻：A/Z 走库里的"最近文件"（按最后播放时间倒序）。
+        // 以前这里直接 return，用户按 A/Z 毫无反应，还把目录当唯一列表来源。
+        std::vector<std::wstring> rec = m_db.Recent(40);
+        if (rec.empty()) return;
+        m_files = std::move(rec);
+        m_index = -1;   // 交给下面的环绕规则：前进从首个开始，后退从末个开始
+    }
     // 环绕：首序的前一个 = 尾序，尾序的后一个 = 首序
     const int n = (int)m_files.size();
     int from = (m_index >= 0 && m_index < n) ? m_index : (delta > 0 ? -1 : n);
@@ -1165,7 +1289,7 @@ void App::StepFile(int delta) {
     if (next >= n) next = 0;
     if (next < 0) next = n - 1;
     if (next == m_index) return;
-    PlayIndex(next);
+    PlayIndex(next, /*resume=*/false);   // 步进不续播
 }
 
 // 【连下播】：循环关 = 播完自动接下一个（首尾环绕，走 StepFile 同一套环绕规则）；
@@ -1583,7 +1707,7 @@ LRESULT App::Handle(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             m_hoverBar = true;
             // 拖动预览：目标量化到帧，变一格才发一次。发的是 Scrub（只丢帧不回头重建），
             // 松手再 EndScrub 补一次完整 seek。
-            const double fps = m_player.Fps() > 1.0 ? m_player.Fps() : 25.0;
+            const double f0 = OpenFps(); const double fps = f0 > 1.0 ? f0 : 25.0;
             const double t = std::round(TimeAtX((float)p.x) * fps) / fps;
             if (std::abs(t - m_scrubSec) > 1e-9) {
                 m_scrubSec = t;
@@ -1602,7 +1726,7 @@ LRESULT App::Handle(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             // 悬停预解：光标停在进度条上，就先把那一格解进仓。点下去时帧已经在仓里，
             // 所以「点哪都是立刻」不是靠点得快，是靠点之前就到了。跳位器忙时它只记最后一格。
             if (overBar) {
-                const double fps = m_player.Fps() > 1.0 ? m_player.Fps() : 25.0;
+                const double f0 = OpenFps(); const double fps = f0 > 1.0 ? f0 : 25.0;
                 const double t = std::round(TimeAtX((float)p.x) * fps) / fps;
                 m_player.PreviewPrefetch(t);
             }
@@ -1679,7 +1803,7 @@ LRESULT App::Handle(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 m_dragSeek = true;
                 SetCapture(hwnd);
                 // 按下即进入预览态：跟手的那一帧先进来，松手才做完整 seek
-                const double fps = m_player.Fps() > 1.0 ? m_player.Fps() : 25.0;
+                const double f0 = OpenFps(); const double fps = f0 > 1.0 ? f0 : 25.0;
                 m_scrubSec = std::round(TimeAtX((float)p.x) * fps) / fps;
                 m_player.Scrub(m_scrubSec);
                 m_advancePosted = false;
@@ -2021,6 +2145,7 @@ LRESULT App::Handle(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         m_cfg.hudHidden = m_hudHidden;
         m_cfg.subPx = m_subPx;
         m_cfg.subShift = m_subShift;
+        SavePlayPos();   // 停在哪写进 VideoPlayer.db（位置，不是 ini：ini 只管界面状态）
         // 多个实例并存时：先关的那几个不写，只留最后关的那个写（它自己的矩形与开关）
         SaveSettingsIfLast();
 

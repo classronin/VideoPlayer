@@ -4,6 +4,8 @@
 
 // 命令行第一个参数（双击视频文件时由外壳传进来）。引号/空格交给 CommandLineToArgvW 处理。
 int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
+    // 进程启动时刻：只有 [diag] startup=1 时才用得上（拆开"点开文件到看见窗口"的四段耗时）
+    const unsigned long long t0 = GetTickCount64();
     std::wstring open;
     int argc = 0;
     if (LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc)) {
@@ -19,7 +21,7 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     App app;
     // 兜一层：任何没被接住的 C++ 异常都在这里变成一句人话，而不是让进程无声消失。
     try {
-        return app.Run(hInst, open);
+        return app.Run(hInst, open, t0);
     } catch (const std::exception& e) {
         MessageBoxW(nullptr, Utf8ToWide(e.what()).c_str(), L"VideoPlayer 异常", MB_ICONERROR);
     } catch (...) {
