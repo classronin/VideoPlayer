@@ -9,8 +9,7 @@ Windows 上的单文件视频播放器：C++20 / 纯 Win32 / 单 EXE。
 
 ![ 截图 ](ScreenShot.png)
 
-![ 快捷教程 ](ScreenShot-Video.mp4)
-
+<video src="https://github.com/classronin/VideoPlayer/blob/main/ScreenShot-Video.mp4" controls></video>
 
 ## 键位
 
