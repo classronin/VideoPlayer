@@ -46,7 +46,7 @@ public:
     void Draw(float w, float h, const HudState& st);
     // F1 快捷信息：一块居中的覆盖层，两列「键 / 作用」。与进度板互不相干，
     // 底栏隐藏时也照画（它回答的是"这软件怎么用"，不是播放状态）。
-    void DrawHelp(float w, float h, float dpi);
+    bool DrawHelp(float w, float h, float dpi);   // false = 一个字都没画（装不下），调用方据此关板
 
 private:
     void SyncDpi(float dpi);

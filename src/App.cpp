@@ -157,10 +157,8 @@ void App::ApplyWindowPlacement() {
     SyncFrameFromClient();   // 没 ini 时是上面的 1280×720；最大化时里面会跳过
     // ini 里记着的无边框/全屏：摆好窗口再切，切的时候正好把"还原态"记成 ini 里的那份。
     // 顺序有讲究：先无边框，再全屏，这样退出全屏时退回的是无边框而不是边框。
-    // m_restoring：启动恢复期间别让 F11 那次"适配"把 ini 里的矩形改掉——用户上次摆的样子优先。
-    m_restoring = usable;
     if (m_cfg.borderless) ToggleBorderless();
-    m_restoring = false;
+    if (m_cfg.fullscreen) ToggleFullscreen();
     if (m_cfg.fullscreen) ToggleFullscreen();
 }
 
@@ -345,13 +343,16 @@ void App::ResetTimeline() {
 void App::ApplyZoom(float factor, float ax, float ay) {
     if (!m_player.Opened()) return;   // 没有视频源 = 没有画面可缩放，滚轮一律不接
     float k0 = m_k;
-    // 规格第36行："如果画面无缩放则无反应" —— k=1 就是无缩放状态，
-    // 因此不允许缩到比适配更小，且回到 1.0 时必须同时归零位移，
-    // 否则会出现"k=1 但画面偏在一边、又没有缩放所以拖不动"的死状态
-    float k1 = std::clamp(k0 * factor, 1.0f, 8.0f);
+    // 下限不是 1.0：k=1 是「适配窗口」，而「实际尺寸」（1 视频像素 = 1 屏幕像素）在
+    // 窗口比视频大时是 k = 1/s < 1。所以下限取 min(1, 1/s)——跟 Photoshop 那条一样，
+    // 允许缩到 100% 为止，再小就只是把画面缩成邮票，没有意义。
+    const double s = FitScale();
+    const float kMin = (s > 0.0) ? (std::min)(1.0f, (float)(1.0 / s)) : 1.0f;
+    const float kMax = (s > 0.0) ? (std::max)(8.0f, (float)(1.0 / s)) : 8.0f;
+    float k1 = std::clamp(k0 * factor, kMin, kMax);
     if (k1 == k0) return;
-    if (k1 <= 1.0f) {
-        m_k = 1.0f;
+    if (k1 <= kMin + 1e-6f) {
+        m_k = kMin;
         m_ox = 0.0f;
         m_oy = 0.0f;
         m_dirty = true;
@@ -551,88 +552,12 @@ void App::SyncFrameFromClient() {
     m_frameH = h;
 }
 
-// 适配后把整块外框拉回工作区：竖窗从 720 高长到 1040 高，中心不动的话上沿会跑到屏幕外。
-// 只挪位置不动尺寸（尺寸已按工作区等比夹过，这里再改就会破坏比例）。
-static void ClampWindowIntoWork(HWND hwnd) {
-    MONITORINFO mi{ sizeof(MONITORINFO) };
-    if (!GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi)) return;
-    RECT wr{};
-    if (!GetWindowRect(hwnd, &wr)) return;
-    int dx = 0, dy = 0;
-    if (wr.right > mi.rcWork.right) dx = mi.rcWork.right - wr.right;
-    if (wr.left + dx < mi.rcWork.left) dx = mi.rcWork.left - wr.left;
-    if (wr.bottom > mi.rcWork.bottom) dy = mi.rcWork.bottom - wr.bottom;
-    if (wr.top + dy < mi.rcWork.top) dy = mi.rcWork.top - wr.top;
-    if (dx || dy)
-        SetWindowPos(hwnd, nullptr, wr.left + dx, wr.top + dy, 0, 0,
-                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-}
-
-// 无边框普通窗口才"适配视频"：把当前客户区的两条边当成一个画框（长边 L、短边 S），
-// 框的方向跟着视频走 —— 横片摆成 L×S（宽 L、高 S），竖片摆成 S×L（宽 S、高 L），
-// 视频等比塞到"塞得下的最大尺寸"：
-//   16:9 → 1280×720    4:3 → 960×720     2.39:1 → 1280×536
-//   9:16 → 720×1280    3:4 → 720×960      9:19.5 → 590×1280（夹工作区后）
-// 关键：框本身不被视频撑大。旧实现"保宽"会把 4:3 撑成 1280×960、把 3:4 撑成 780×1040，
-// 窗口随片子比例无限膨胀；现在窗口尺寸只在 1280×720 与 720×1280 之间翻方向。
-void App::FitWindowToVideo(bool ignoreZoom) {
-    if (!m_hwnd || m_fullscreen || !m_borderless) return;
-    if (IsZoomed(m_hwnd) || m_blMax) return;
-    const double aspect = EffectiveAspect();
-    if (aspect <= 0.0) return;
-    // 画面缩放过 = 用户正在自己摆画，不抢他的窗口；换片例外（视图随后就复位）
-    if (!ignoreZoom && (std::fabs(m_k.load() - 1.0f) >= 1e-4f || std::fabs(m_ox.load()) >= 0.5f ||
-                        std::fabs(m_oy.load()) >= 0.5f))
-        return;
-
-    RECT cr{};
-    if (!GetClientRect(m_hwnd, &cr)) return;
-    const int cw0 = (int)(cr.right - cr.left), ch0 = (int)(cr.bottom - cr.top);
-    if (cw0 <= 0 || ch0 <= 0) return;
-
-    // 画框取"基准"而不是"当前客户区"：否则每适配一次就内接缩一圈，连播会一路缩水
-    const int L = m_frameW > m_frameH ? m_frameW : m_frameH;   // 长边
-    const int S = m_frameW > m_frameH ? m_frameH : m_frameW;   // 短边
-    const bool portrait = aspect < 1.0;
-    const int bw = portrait ? S : L;       // 画框宽
-    const int bh = portrait ? L : S;       // 画框高
-
-    // 等比塞进画框：哪条边先顶住就以哪条边为准
-    int cw, ch;
-    if ((double)bw / (double)bh > aspect) {    // 框比视频更"宽" → 高度顶满
-        ch = bh;
-        cw = (int)std::lround(bh * aspect);
-    } else {                                  // 框比视频更"高/窄" → 宽度顶满
-        cw = bw;
-        ch = (int)std::lround(bw / aspect);
-    }
-
-    // 装不下就等比收进工作区（720×1280 在 1920×1040 上就是这一步，得 585×1040）
-    int fx = 0, fy = 0;
-    FrameExtents(m_hwnd, fx, fy);
-    MONITORINFO mi{ sizeof(MONITORINFO) };
-    if (GetMonitorInfoW(MonitorFromWindow(m_hwnd, MONITOR_DEFAULTTONEAREST), &mi)) {
-        const int maxCW = (mi.rcWork.right - mi.rcWork.left) - fx;
-        const int maxCH = (mi.rcWork.bottom - mi.rcWork.top) - fy;
-        if (maxCW > 0 && maxCH > 0 && (cw > maxCW || ch > maxCH)) {
-            if ((double)cw / maxCW > (double)ch / maxCH) { cw = maxCW; ch = (int)std::lround(cw / aspect); }
-            else { ch = maxCH; cw = (int)std::lround(ch * aspect); }
-        }
-    }
-
-    if (cw < 320) { cw = 320; ch = (int)std::lround(cw / aspect); }
-    if (ch < 180) { ch = 180; cw = (int)std::lround(ch * aspect); }
-
-    if (std::abs(cw - cw0) <= 1 && std::abs(ch - ch0) <= 1) return;   // 已经贴合，别白挪一次
-    SetClientSizeKeepingCenter(cw, ch);
-    ClampWindowIntoWork(m_hwnd);
-}
+// 曾经的 FitWindowToVideo / ClampWindowIntoWork 已删除（2026-12-15）：
+// 窗口尺寸不再跟随视频比例。理由见 ToggleBorderless 上方注释。
 
 void App::ResetView() {
-    // "缩放后不适配，只有重置才立即适配"：先把视图归零，再让窗口跟上视频比例。
-    // 归零必须在前——FitWindowToVideo 会看 m_k/m_ox/m_oy 判断"用户是否正在自己摆画"。
-    const bool wasZoomed = std::fabs(m_k - 1.0f) >= 1e-4f || std::fabs(m_ox) >= 0.5f ||
-                           std::fabs(m_oy) >= 0.5f;
+    // 把画框归零：缩放、位移、旋转、翻转全回到"原样"。
+    // 窗口一概不动——窗口尺寸是用户的地盘（拖边/最大化/全屏），视频自己缩进画框里。
     m_k = 1.0f;
     m_ox = 0.0f;
     m_oy = 0.0f;
@@ -641,7 +566,6 @@ void App::ResetView() {
     m_flipV = false;
     m_pendingViewReset = false;
     m_dirty = true;
-    if (wasZoomed) FitWindowToVideo();   // 只有"确实缩放过"才重排窗口，避免 HOME 变成"把窗口缩回去"
 }
 
 // 放掉冻结帧（自己 AddRef 的那一份引用）
@@ -654,6 +578,26 @@ void App::ClearFreeze() {
     // mpv 那份快照由引擎自己持有，这里只把「用不用它」的开关关掉：
     // 开片失败时若还开着，会一直显示上一部片的画面，看着像"文件其实播起来了"。
     m_freezeMpvOn = false;
+}
+
+// 「适配窗口」时的缩放比（1 视频像素 → s 屏幕像素）；0 = 还算不出来。
+// 「实际尺寸」= k 取 1/s：视频按原始像素铺开，窗口不动，超出画框的部分被裁掉。
+double App::FitScale() const {
+    const int W = (int)m_gfx.Width(), H = (int)m_gfx.Height();
+    const int vw = m_vidW.load(), vh = m_vidH.load();
+    const bool rot90 = (m_rot == 90 || m_rot == 270);
+    const int rw = rot90 ? vh : vw, rh = rot90 ? vw : vh;
+    if (W <= 0 || H <= 0 || rw <= 0 || rh <= 0) return 0.0;
+    return std::min((double)W / rw, (double)H / rh);
+}
+
+// 时间轴最深跨度：一格 = 一帧，画面上大约留 10 帧。和 StretchToSpan 里的 clamp 同一套算法。
+double App::MinSpanSeconds() const {
+    const double dur = m_player.Duration();
+    if (dur <= 0.0) return 0.0;
+    const double f0 = OpenFps(); const double fps = f0 > 1.0 ? f0 : 25.0;
+    const double maxNs = std::clamp(dur * fps / 10.0, 1.0, 100000.0);
+    return std::max(dur / maxNs, 1e-3);
 }
 
 // 位移边界，语义照 ImageBrowser\src\ImageBrowser.cpp:679-683
@@ -790,10 +734,6 @@ void App::RenderLoop() {
                 m_vidW = pw;
                 m_vidH = ph;
                 if (m_aspect <= 0.0) m_aspect = (double)pw / (double)ph;
-                if (m_pendingFit) {          // 开片时尺寸没到，到了再适配窗口
-                    m_pendingFit = false;
-                    FitWindowToVideo(true);
-                }
                 m_dirty = true;
             }
             // 新片首帧真出来了才算换片空窗结束：视图复位补上，上一片冻住的那一帧放掉。
@@ -1041,7 +981,11 @@ void App::RenderLoop() {
 
         if (m_r2dReady && !m_hudHidden) m_hud.Draw((float)W, (float)H, st);
         // F1 快捷信息：独立覆盖层，底栏隐藏时也照样显示（是"帮助"，不是进度板的一部分）
-        if (m_r2dReady && m_help) m_hud.DrawHelp((float)W, (float)H, st.dpi);
+        if (m_r2dReady && m_help) {
+            // 装不下就自动关板：开着看不见、Esc 还要多按一次，是多余的。
+            // 窗口放大后不会自己再弹回来，要重新按 F1——这是有意的，板子不该自己长出来。
+            if (!m_hud.DrawHelp((float)W, (float)H, st.dpi)) { m_help = false; m_dirty = true; }
+        }
 
         media.unlock();   // 绘制指令已全部入队；Present 等垂直同步时不再占着媒体锁
 
@@ -1213,13 +1157,10 @@ void App::PlayIndex(int idx, bool resume) {
 
     m_dirty = true;   // 标题固定为「VideoPlayer - ClassRonin」：换文件不再改窗口标题
 
-    // 无边框窗口态：新片比例和窗口对不上就按比例收一次（有边框一律不管，保持原尺寸）
-    // 正片尺寸可能要一两秒才从 mpv 出来（大 mkv），到了再适配，不要在打开当场瞎缩。
-    if (opened) {
-        // 比例已知（真实的或库里记的）就当场适配；一点都不知道才等尺寸到了再说
-        if (m_aspect > 0.0) FitWindowToVideo(true);
-        else m_pendingFit = true;
-    }
+    // 窗口尺寸不再跟片子走：不管有边框还是无边框，换片一律不动窗口。
+    // 尺寸只由三件事决定——用户拖边/拖角、最大化、全屏。
+    // 这不只是口味问题：窗口尺寸一变，libplacebo 就按新分辨率重编一批 pass，
+    // shadercache 会为每个尺寸长出一套文件，换片时画面还要跟着跳一下。
 
     // 弹窗一律在锁外：模态循环期间渲染线程不能因为等媒体锁而整块冻住（那就是"卡"）
     if (!opened) {
@@ -1375,9 +1316,11 @@ void App::ToggleMaximize() {
     m_dirty = true;
 }
 
-// F11：边框 / 无边框。两套模式对应两套尺寸语义，所以它不只是换外框：
-//   进无边框窗口态 → 立刻按视频比例收一次（FitWindowToVideo）；
-//   回有边框     → 归位默认 1280×720（非最大化时），从此不再适配视频。
+// F11：边框 / 无边框。两种形态只换外框，**都不再跟随视频比例**：
+//   进无边框 → 保持当前客户区尺寸（只把外框换成 WS_POPUP，四边四角照样能拖）；
+//   回有边框 → 归位默认 1280×720（非最大化时），从此也不适配视频。
+// 以前"进无边框就按比例收一次"的做法，是让窗口替视频让位；现在反过来，
+// 窗口是用户的地盘，视频自己缩进画框里。
 void App::ToggleBorderless() {
     if (m_fullscreen) { ToggleFullscreen(); return; }   // 全屏时按 F11：先退回窗口态，不叠两套状态
     if (!m_borderless) {
@@ -1421,8 +1364,6 @@ void App::ToggleBorderless() {
                              SWP_NOACTIVATE);
         }
         SyncFrameFromClient();   // 进无边框后客户区没变（上面保的就是客户区），画框基准照旧；最大化时里面会跳过
-        // 进了无边框窗口态就等于开启"适配视频"：立刻按当前片子的比例收一次
-        if (!m_blMax && !m_restoring) FitWindowToVideo();
     } else {
         SetWindowLongPtrW(m_hwnd, GWL_STYLE, m_savedStyle);
         SetWindowLongPtrW(m_hwnd, GWL_EXSTYLE, m_savedExStyle);
@@ -1555,10 +1496,11 @@ LRESULT App::Handle(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
 
-    // 拖边/拖角：只在无边框窗口态下锁客户区尺寸及其比例
-    // （外框尺寸 = 客户区 + 当前 DPI 实测的边框厚度）。
-    // 有边框、最大化、画面缩放后，AspectLocked() 全返回 false，三处豁免都在那一个函数里。
+    // 拖边/拖角：**默认自由**（窗口是用户的地盘，想拉成什么比例就什么比例）；
+    // 按住 Shift 才把客户区锁在视频比例上（外框 = 客户区 + 当前 DPI 实测的边框厚度）。
+    // 有边框、最大化、画面缩放过，AspectLocked() 全返回 false —— 那时按 Shift 也不锁。
     case WM_SIZING: {
+        if ((GetKeyState(VK_SHIFT) & 0x8000) == 0) return TRUE;   // 没按 Shift：交给系统原样拖
         if (!AspectLocked()) return TRUE;
         RECT* r = (RECT*)lp;
         int fx = 0, fy = 0;
@@ -1882,16 +1824,38 @@ LRESULT App::Handle(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
 
     case WM_RBUTTONUP: {
-        // 右键 = 「眼前这块东西归零」：光标在底栏上归时间轴，在画面上归画面。
-        // 两者不再绑一起——缩时间轴不会把画面缩放/旋转一起清掉。
+        // 右键 = 「眼前这块东西」在两种状态之间来回：
+        //   底栏上：时间轴全片铺满  ←→  放大到上限（一格一帧，约 10 帧可见）
+        //   画面上：适配窗口        ←→  实际尺寸（1 视频像素 = 1 屏幕像素，窗口不动）
+        // 两者互不牵连：缩时间轴不会清掉画面缩放，反之亦然。
         POINT p{};
         GetCursorPos(&p);
         ScreenToClient(hwnd, &p);
         HudLayout L = LayoutForHit();
         if (L.valid && p.y >= L.bar.top) {
-            ResetTimeline();
+            const double minSpan = MinSpanSeconds();
+            // 已经贴在最大放大 → 回全片；否则一路放大到上限（锚在播放头那一格上）
+            if (minSpan > 0.0 && ViewSpan() <= minSpan * 1.02) {
+                ResetTimeline();
+            } else {
+                const double span = ViewSpan();
+                const double pos = m_player.Clock();
+                float f = span > 0.0 ? (float)((pos - m_viewStart.load()) / span) : 0.5f;
+                f = std::clamp(f, 0.0f, 1.0f);
+                const float ax = L.track.left + f * (float)(L.track.right - L.track.left);
+                StretchToSpan(0.0, ax);   // 0 → 内部 clamp 到 minSpan，就是"上限"
+            }
         } else {
-            ResetView();
+            const double s = FitScale();
+            const float kActual = s > 0.0 ? (float)(1.0 / s) : 1.0f;
+            // 已经在实际尺寸 → 回"适配窗口"；否则（含任意缩放态）→ 去实际尺寸
+            if (s > 0.0 && std::fabs(m_k - kActual) <= 0.01f) {
+                ResetView();
+            } else {
+                m_k = kActual;
+                m_ox = 0.0f;
+                m_oy = 0.0f;
+            }
             m_dirty = true;
         }
         return 0;

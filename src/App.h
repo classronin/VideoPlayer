@@ -68,26 +68,28 @@ private:
     void StretchToSpan(double span, float anchorX);   // 直接给可视跨度（秒），按住滚轮连续缩放用
     void ResetTimeline();                             // 时间轴归 1（只归时间轴，不碰画面）
     bool VideoPlacement(int vw, int vh, RECT& dst, RECT& src, RECT* full = nullptr);
+    // 「适配窗口」时的缩放比（1 视频像素 → s 屏幕像素）；0 = 还算不出来。
+    // 「实际尺寸」就是 k = 1/s：一个视频像素占一个屏幕像素，窗口不变、超出部分裁掉。
+    double FitScale() const;
+    // 时间轴最深能缩到的跨度（一格一帧，约 10 帧可见）；0 = 片长还不知道
+    double MinSpanSeconds() const;
     void ClampPan();          // 位移边界：照 ImageBrowser::ComputeLayout 的 LimitOffsets
     void ResetView();
     // 窗口尺寸（客户区，不是外框）与视频比例。两套模式互不相干：
-    //   无边框窗口态（非最大化）= 适配视频：打开/换片/F11 进来 都按比例收窗口，拖边锁比例；
-    //   有边框（非最大化）     = 不适配：打开不动尺寸，拖边不锁比例，交系统原样拖。
-    // 最大化 / 真全屏一律不参与（画面适配窗口，窗口不迁就视频）。
+    //   **两种模式都不再跟随视频比例**（2026-12-15）：窗口尺寸只由用户拖边/拖角、
+    //   最大化、全屏决定。无边框普通窗口默认 1280x720，四边四角 8px 命中区照样能拖。
+    //   换片时窗口一动不动——这不只是口味：窗口尺寸一变，libplacebo 就按新尺寸重编一批
+    //   pass，shadercache 会为每个尺寸长出一套文件，换片画面还要跟着跳一下。
+    // 最大化 / 真全屏一律不参与（画面适配窗口，窗口从不迁就视频）。
     bool AspectLocked() const; // 仅无边框窗口态：未最大化 且 画面未缩放（m_k/m_ox/m_oy 都是默认值）
     double EffectiveAspect() const;  // 源宽高比按当前旋转换算后的有效比例（0 = 未知）
     void SetClientSizeKeepingCenter(int cw, int ch);   // 默认 1280x720 / 回有边框时归位
-    void SyncFrameFromClient();   // 把当前客户区记成"画框"基准（只在用户手动拖完/换模式时调）
-    // 仅无边框普通窗口：把当前客户区的长边/短边当画框，框的方向跟视频走，视频等比塞进去
-    // （16:9 → 1280x720，9:16 → 720x1280，4:3 → 960x720，2.39:1 → 1280x536）。
-    // ignoreZoom=true：换片时用（视图紧随其后会复位，缩放状态不该挡住适配）。
-    void FitWindowToVideo(bool ignoreZoom = false);
+    void SyncFrameFromClient();   // 把当前客户区记进 m_frameW/H（窗口尺寸的镜像）
 
-    // 画框基准：适配只读它、不改它。若拿"当前客户区"当框，每适配一次就被内接缩一圈，
-    // 连播几集窗口会一路缩下去（16:9 → 4:3 → 16:9 是 1280x720 → 960x720 → 960x540）。
+    // 客户区尺寸的镜像（拖完边/换模式时同步）。现在没有任何"适配"消费它，
+    // 留着是为了万一要回答"窗口现在多大"时不必再问一次系统。
     int m_frameW = 1280, m_frameH = 720;
     RECT m_fsClient{};          // 进全屏那一刻的客户区（全屏中关程序要存它，不是全屏矩形）
-    bool m_restoring = false;   // 启动恢复 ini 矩形期间：F11 那次适配不许改尺寸
 
     HWND m_hwnd = nullptr;
     Settings m_cfg;            // 与 exe 同级的 VideoPlayer.ini
@@ -162,8 +164,7 @@ private:
     bool m_pendingViewReset = false;               // 视图复位推迟到新片首帧，冻结帧才不会被重置成 100%
     // 进程启动零点（GetTickCount64）。渲染线程记 [diag] ms_video 时要它，所以留在成员上。
     unsigned long long m_t0 = 0;
-    bool m_pendingFit = false;                     // 开片时尺寸还没到，等它到了再按比例适配窗口
-    double m_openWatch = 0.0;                      // 本轮开片的时刻（异步失败检测用）
+        double m_openWatch = 0.0;                      // 本轮开片的时刻（异步失败检测用）
     bool m_openFailReported = false;
     void ClearFreeze();
 

@@ -77,6 +77,24 @@ bool Mpv::Init(Gfx* gfx, HWND hwnd, UINT msg) {
     mpv_set_option_string(m_mpv, "autorotate", "no");   // 旋转是 Gfx::VideoDraw.rotation 的事
     mpv_set_option_string(m_mpv, "screenshot-sw", "no"); // 截图走 GPU，回原生分辨率
 
+    // 着色器编译结果落盘（编译一次，往后直接读 DXBC）。
+    // libmpv 的渲染后端默认就是 gpu-next（libplacebo）——vo_libmpv.c 的 render_backends
+    // 数组是 gpu_next 在前。而它已经把 pl_cache 接好了：video/out/gpu_next/video.c 的
+    // cache_init() + pl_gpu_set_cache()。缺的只是一个目录：默认走 mp_find_user_file，
+    // 我们设了 config=no，那条 user path 拿不到，于是 dir 为空、cache_create 直接跳过，
+    // pl_gpu_set_cache(gpu, NULL)——整条缓存链沉默地空转，每次启动都把
+    // GLSL→SPIR-V→HLSL→DXBC 重走一遍（ms_mpv 那 200 多毫秒的大头）。
+    // 这里钉死成 exe 同目录的 shadercache\，不依赖任何环境变量。
+    {
+        wchar_t exe[MAX_PATH] = {};
+        if (GetModuleFileNameW(nullptr, exe, MAX_PATH) > 0) {
+            std::wstring cache = DirOf(exe) + L"\\shadercache";
+            CreateDirectoryW(cache.c_str(), nullptr);   // 已存在也无所谓
+            std::string u8 = WideToUtf8(cache);
+            mpv_set_option_string(m_mpv, "gpu-shader-cache-dir", u8.c_str());
+        }
+    }
+
     int r = mpv_initialize(m_mpv);
     if (r < 0) { Err(mpv_error_string(r)); return false; }
 

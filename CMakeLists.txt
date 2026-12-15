@@ -62,6 +62,7 @@ endforeach()
 add_executable(VideoPlayer
   src/main.cpp
   src/Util.cpp
+  src/Db.cpp
   src/Mpv.cpp
   src/Gfx.cpp
   src/Audio.cpp
@@ -74,6 +75,7 @@ add_executable(VideoPlayer
   src/Shot.cpp
   src/Sub.cpp
   src/App.cpp
+  src/ClassRonin_QRData.cpp
   src/VideoPlayer.rc
 )
 
@@ -93,7 +95,9 @@ target_include_directories(VideoPlayer PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/src
   ${CMAKE_CURRENT_SOURCE_DIR}/src/mpv
   ${FFMPEG_INCLUDE_DIRS}
-  ${VIPS_INCLUDE_DIRS})
+  ${VIPS_INCLUDE_DIRS}
+  # sqlite3.h（vcpkg x64-windows-static）：VideoPlayer.db 用
+  ${VCPKG_INSTALLED_DIR}/x64-windows-static/include)
 
 target_compile_definitions(VideoPlayer PRIVATE ${VIPS_DEFINES})
 
@@ -116,6 +120,8 @@ target_link_libraries(VideoPlayer PRIVATE
   lcms2 libcurl dav1d vpx vpl libwebp libwebpmux libsharpyuv jpeg iconv
   # Windows SDK
   d3d11 dxgi d3dcompiler windowscodecs dwmapi shcore ole32 oleaut32 uuid avrt winmm shlwapi comdlg32 imm32
+  # VideoPlayer.db：vcpkg 静态 sqlite3（不产生 DLL，发布物仍是 exe + ini + db）
+  sqlite3
   ws2_32 bcrypt ncrypt crypt32 iphlpapi secur32 shell32 version uxtheme
   # 静态进 exe 才需要补的三件：mpv 用 PathCch* 规范化路径、opengl32 的 wgl 符号、
   # 以及 osdep/win32_smtc.cpp 的 C++/WinRT 激活工厂（windowsapp.lib）

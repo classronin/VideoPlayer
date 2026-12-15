@@ -256,8 +256,10 @@ void Hud::Draw(float w, float h, const HudState& st) {
 }
 
 // F1 快捷信息。全部键位集中在这里，改键位时只改这两张表。
-void Hud::DrawHelp(float w, float h, float dpi) {
-    if (!m_r2d) return;
+// 返回 false = 这一帧一个字都没画（窗口小到连 0.5 倍都装不下）。
+// App 收到 false 就把 F1 关掉：开着却看不见，按 Esc 还要多按一次，是多余的。
+bool Hud::DrawHelp(float w, float h, float dpi) {
+    if (!m_r2d) return false;
 
     struct Row { const wchar_t* key; const wchar_t* desc; };
     // 左列：播放与文件；右列：画面与字幕
@@ -275,7 +277,7 @@ void Hud::DrawHelp(float w, float h, float dpi) {
         { L"+ / -",    L"播放速度 ±0.1" },
         { L"Ctrl",     L"进度板显示 / 隐藏" },
         { L"回车",     L"最大化 / 还原（不换外框）" },
-        { L"F11",      L"边框 / 无边框（无边框才适配视频）" },
+        { L"F11",      L"边框 / 无边框（都不改窗口尺寸）" },
         { L"双击",     L"真全屏 / 还原" },
     };
     static const Row kRight[] = {
@@ -287,7 +289,9 @@ void Hud::DrawHelp(float w, float h, float dpi) {
         { L"H",        L"水平翻转" },
         { L"V",        L"垂直翻转" },
         { L"HOME",     L"画面与速度归零" },
-        { L"底栏右键", L"时间轴归全片" },
+        { L"画面右键", L"适配窗口 / 实际尺寸" },
+        { L"底栏右键", L"全片铺满 / 放大到上限" },
+        { L"Shift+拖边", L"锁视频比例（默认自由）" },
         { L"Alt + +",  L"字幕字号 +2px" },
         { L"Alt + -",  L"字幕字号 -2px" },
         { L"Alt ↑ ↓",  L"字幕上 / 下移 2px" },
@@ -377,7 +381,7 @@ void Hud::DrawHelp(float w, float h, float dpi) {
     }
 
     const Geo g = geo(d);
-    if (g.pw > w - 20.0f * d || g.ph > h - 20.0f * d) return;   // 极端小窗（缩到 0.5 仍装不下）
+    if (g.pw > w - 20.0f * d || g.ph > h - 20.0f * d) return false;   // 极端小窗（缩到 0.5 仍装不下）
     const float px = std::round((w - g.pw) * 0.5f);             // 水平居中
     const float py = std::round((h - g.ph) * 0.5f);
 
@@ -393,9 +397,29 @@ void Hud::DrawHelp(float w, float h, float dpi) {
     }
 
     auto drawCol = [&](const Row* t, int n, float x, float y0_, float width) {
+        // 键名与说明之间一段虚线（leader）。理由是视觉分组：没有线时，
+        // "F1 本页开关 / Esc 关帮助" 两行的键名与说明靠间距区分，眼睛会把
+        // 上一行的说明读成下一行键名的注解——用户实测会误读。
+        //
+        // 力度问题：面板是 232/255 的黑，但它盖在视频画面上，背后可能是白墙也可能是
+        // 黑场。单色灰线无论调多亮，总有一半场景读不出来（调亮了黑场上发白也是糊）。
+        // 所以用「暗槽 + 亮虚线」两遍：下面 1px 黑实线当槽，上面 1px 亮虚线当骨。
+        // 亮处靠黑槽定边界，暗处靠亮骨定位置，两遍都不用动面板不透明度。
+        const float th = std::round(d) < 1.0f ? 1.0f : std::round(d);
+        const float dash = 4.0f * d, gapd = 3.0f * d;
+        const float thText = (float)m_r2d->text_height(g.keySize);
         for (int i = 0; i < n; ++i) {
             const float y = y0_ + i * g.rowH;
             TextAt(x, y, t[i].key, g.keySize, Accent());
+            const float kw = m_r2d->text_width(t[i].key, g.keySize);
+            const float lx0 = x + kw + 8.0f * d;
+            const float lx1 = x + g.keyW - 10.0f * d;
+            const float ly = y + thText * 0.5f - th * 0.5f;
+            if (lx1 > lx0) {
+                m_r2d->rect(Rect{ lx0, ly, lx1 - lx0, th }, Color{ 0, 0, 0, 120 });   // 槽
+                for (float lx = lx0; lx + dash <= lx1; lx += dash + gapd)
+                    m_r2d->rect(Rect{ lx, ly, dash, th }, Color{ 255, 255, 255, 132 });  // 骨
+            }
             TextAt(x + g.keyW, y, t[i].desc, g.textSize, Fg());
         }
         (void)width;
@@ -431,4 +455,5 @@ void Hud::DrawHelp(float w, float h, float dpi) {
     const float kx = px + g.pad + g.brandW + g.colGap;
     drawCol(kLeft, nL, kx, y0, g.wL);
     drawCol(kRight, nR, kx + g.wL + g.gap, y0, g.wR);
+    return true;
 }
