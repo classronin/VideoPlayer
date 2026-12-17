@@ -58,6 +58,7 @@ private:
     void BuildSettingRows(std::vector<HudSetRow>& rows) const;
     void SetSettingBool(int id, bool v);
     void SetSettingNum(int id, double v);
+    void ResetAllSettings();
     void CycleSettingSelect(int id, int dir);
     void BuildSelectOptions(int id, std::vector<std::wstring>& opts, int& cur) const;
     void ApplySelectOption(int id, int idx);

@@ -710,11 +710,27 @@ void Hud::DrawSettings(float w, float h, float dpi, const std::vector<HudSetRow>
     const HudRect closeR(px + pw - pad - closeSz, std::round(py + (titleH - closeSz) * 0.5f),
                          px + pw - pad, std::round(py + (titleH + closeSz) * 0.5f));
     Icon(closeR, L"\xE8BB", titleFs, Color{ 255, 255, 255, 255 });
-    const std::wstring hint = L"F2 / Esc 关闭    ↑↓ 选择  ←→ 调整";
-    const float hintW = m_r2d->text_width(hint, hintFs);
-    TextAt(closeR.left - 12.0f * u - hintW,
-           py + std::round((titleH - float(m_r2d->text_height(hintFs))) * 0.5f),
-           hint, hintFs, Color{ 255, 255, 255, 130 });
+    // 关闭 X 左侧：重置按钮（点击把所有 F2 设置恢复默认）
+    const std::wstring resetLbl = L"重置";
+    const int resetFs = std::max(1, (int)std::lround(19.0f * u));
+    const float resetTW = m_r2d->text_width(resetLbl, resetFs);
+    const HudRect resetR(closeR.left - 12.0f * u - resetTW - 20.0f * u, closeR.top,
+                         closeR.left - 12.0f * u, closeR.bottom);
+    const bool resetHot = hotId == kSetResetId;
+    if (resetHot) {
+        m_r2d->rrect(Rect{ resetR.left, resetR.top, resetR.right - resetR.left,
+                           resetR.bottom - resetR.top }, 5.0f * u, Color{ 255, 255, 255, 36 });
+    }
+    TextCenter(resetR, resetLbl, resetFs,
+               resetHot ? Color{ 255, 255, 255, 255 } : Color{ 255, 255, 255, 215 });
+    {
+        const float rth = float(m_r2d->text_height(hintFs));
+        const std::wstring hint = L"F2 / Esc 关闭    ↑↓ 选择  ←→ 调整";
+        const float hintW = m_r2d->text_width(hint, hintFs);
+        TextAt(resetR.left - 12.0f * u - hintW,
+               py + std::round((titleH - rth) * 0.5f),
+               hint, hintFs, Color{ 255, 255, 255, 130 });
+    }
     const float lineTh = std::max(1.0f, d);
     m_r2d->rect(Rect{ px + pad, std::round(py + titleH - lineTh), pw - 2.0f * pad, lineTh },
                 Color{ 255, 255, 255, 24 });
@@ -785,6 +801,7 @@ void Hud::DrawSettings(float w, float h, float dpi, const std::vector<HudSetRow>
         if (r.right > r.left && r.bottom > r.top) widgets.push_back(SetWidget{ id, part, r });
     };
     addHit(0, SetPart::Control, closeR);   // 关闭按钮（id 0 保留给标题栏 X）
+    addHit(kSetResetId, SetPart::Control, resetR);   // 恢复默认
 
     for (int vi = 0; vi < vis; ++vi) {
         const int idx = first + vi;

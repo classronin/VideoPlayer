@@ -230,6 +230,56 @@ void App::SetSettingNum(int id, double v) {
     m_dirty = true;
 }
 
+void App::ResetAllSettings() {
+    // F2 全部项恢复 Settings.h 默认值（运行中立即生效；写回 ini 仍走正常关窗保存）
+    if (m_setEditDrag) { m_setEditDrag = false; ReleaseCapture(); }
+    if (m_setDragId >= 0) { m_setDragId = -1; ReleaseCapture(); }
+    m_setEditId = -1;
+    m_setEditFresh = false;
+    m_setEditCaret = m_setEditAnchor = 0;
+    SetSettingBool(kSetLoop, true);
+    SetSettingNum(kSetVolume, 100);
+    SetSettingBool(kSetMuted, false);
+    SetSettingBool(kSetAudio, true);
+    m_cfg.audioDevice = L"auto";
+    m_player.SetAudioDevice("auto");
+    SetSettingBool(kSetResume, true);
+    SetSettingBool(kSetSavePos, true);
+    SetSettingNum(kSetSpeedStep, 1.0);
+    SetSettingNum(kSetSpeedMax, 50.0);
+    SetSettingNum(kSetKeySpeedStep, 2.0);
+    SetSettingBool(kSetHudReserve, true);
+    SetSettingNum(kSetHudAutoHide, 3000);
+    SetSettingNum(kSetCursorHide, 2000);
+    SetSettingBool(kSetSideArrows, true);
+    m_cfg.accentRgb = kAccentDefault;
+    m_cfg.accentText = L"#6E7B6C";
+    ApplyAccent();
+    SetSettingNum(kSetSubPx, 0);
+    SetSettingNum(kSetSubStep, 2);
+    SetSettingNum(kSetSubShift, 0);
+    SetSettingBool(kSetSeekMode, true);
+    SetSettingNum(kSetSeekSecLeft, 5.0);
+    SetSettingNum(kSetSeekSecUp, 20.0);
+    SetSettingNum(kSetSeekLeft, 0.05);
+    SetSettingNum(kSetSeekUp, 10.0);
+    SetSettingNum(kSetSeekFrames, 60);
+    SetSettingBool(kSetEsc, true);
+    SetSettingBool(kSetDblClickMode, true);
+    SetSettingBool(kSetEnterMode, true);
+    SetSettingNum(kSetDblClickMs, 200);
+    SetSettingBool(kSetRestoreSize, false);
+    SetSettingBool(kSetRestorePos, true);
+    m_setHover = kSetLoop;
+    m_setHot = -1;
+    m_setHoverPart = SetPart::None;
+    m_setNavVisible = false;
+    m_setDropId = -1;
+    m_setDropHover = -1;
+    m_setFirst = 0;
+    m_dirty = true;
+}
+
 void App::BuildSelectOptions(int id, std::vector<std::wstring>& opts, int& cur) const {
     opts.clear();
     cur = 0;
@@ -813,7 +863,7 @@ LRESULT App::HandleSettingsMouse(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             int id = -1;
             SetPart part = SetPart::None;
             const bool onCtrl = m_hud.SettingsHit((float)p.x, (float)p.y, id, part) &&
-                                id >= 0 && part != SetPart::None;
+                                part != SetPart::None && (id >= 0 || id == kSetResetId);
             const int nh = onCtrl ? id : -1;
             const SetPart np = onCtrl ? part : SetPart::None;
             if (nh != m_setHot || np != m_setHoverPart) {
@@ -854,7 +904,7 @@ LRESULT App::HandleSettingsMouse(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (m_setEditId >= 0) SettingCommitEdit(true);
                 if (m_setEditId >= 0) return 0;   // 非法输入：留在原框继续改
             }
-            if (!hit || id < 0 || part == SetPart::None) {
+            if (!hit || part == SetPart::None || (id < 0 && id != kSetResetId)) {
                 m_setHot = -1;   // 空白：清掉悬停控件，吞掉不动作
                 m_setHoverPart = SetPart::None;
                 m_dirty = true;
@@ -862,6 +912,7 @@ LRESULT App::HandleSettingsMouse(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             const SetMeta* m = FindSetMeta(id);
             if (!m) {
+                if (id == kSetResetId) { ResetAllSettings(); return 0; }   // 标题栏「重置」
                 if (id == 0) { CloseSettings(); return 0; }   // 标题栏关闭 X
                 return 0;
             }

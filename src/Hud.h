@@ -64,6 +64,7 @@ enum class HudSetKind { Header, Toggle, Slider, Number, Color, Select };
 // 一行内的命中分区（替代魔数 0/1/2/3）：Control = 开关/选择框/颜色色块，Slider = 滑块轨道，
 // Field = 数值/颜色输入框，None = 行内空白（只吞事件，不动作、不改焦点）
 enum class SetPart { None = 0, Control, Slider, Field };
+inline constexpr int kSetResetId = -2;   // F2 标题栏「重置」按钮（标题栏关闭 X 用 id 0）
 
 struct HudSetRow {
     int id = -1;
