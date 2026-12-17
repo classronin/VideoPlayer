@@ -125,40 +125,94 @@ static void AdjustRectByFrame(HWND hwnd, RECT& r, bool clientToWindow);
 static bool ClientRectOnScreen(HWND hwnd, RECT& r);
 
 void App::ApplyWindowPlacement() {
-    // ini 里的矩形可能来自已拔掉的显示器/改过的分辨率：和工作区没交集就丢弃，交给系统默认位置
-    bool usable = false;
+    // [window] 两个开关：
+    //   restore_size=0（默认）普通窗口固定 1280x720；1 = 用 ini 记的宽高
+    //   restore_pos =1（默认）位置沿用 ini 记的左上角，超出显示器就贴到工作区边上；0 = 居中（主显示器工作区）
+    // 最大化/全屏不受这两个开关影响，各看 maximized / fullscreen。
+    // DWM 不可见缩放边：Win10/11 给标准窗口外框裹着一圈看不见的边（左右下约 7px @100%，顶 0）。
+    // 贴边要让「看得见的矩形」贴工作区，所以先把这圈厚度量出来：live 量 DWM 可见外框，
+    // 量不到（隐藏/未合成）就退回系统度量（SM_CXPADDEDBORDER + SM_CXFIXEDFRAME）。
+    int invL = 0, invT = 0, invR = 0, invB = 0;
+    {
+        using DwmFn = HRESULT(WINAPI*)(HWND, DWORD, PVOID, DWORD);
+        static const DwmFn dwm = []() -> DwmFn {
+            HMODULE m = LoadLibraryW(L"dwmapi.dll");
+            return m ? (DwmFn)GetProcAddress(m, "DwmGetWindowAttribute") : nullptr;
+        }();
+        RECT wr{}, vb{};
+        if (dwm && SUCCEEDED(dwm(m_hwnd, 9 /* DWMWA_EXTENDED_FRAME_BOUNDS */, &vb, sizeof(vb))) &&
+            GetWindowRect(m_hwnd, &wr)) {
+            invL = vb.left - wr.left;
+            invT = vb.top - wr.top;
+            invR = wr.right - vb.right;
+            invB = wr.bottom - vb.bottom;
+        }
+        if (invL < 0 || invL > 64 || invR < 0 || invR > 64 || invB < 0 || invB > 64 || invT < 0 || invT > 64)
+            invL = invT = invR = invB = 0;
+        if (invL == 0 && invR == 0 && invB == 0) {
+            const UINT dpi = GetDpiForWindow(m_hwnd);
+            const int pad = GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+            const int fx  = GetSystemMetricsForDpi(SM_CXFIXEDFRAME, dpi);
+            invL = invR = invB = pad + fx;   // 4 + 3 = 7 @100%
+        }
+    }
+    RECT saved{};
+    bool haveSize = false;
     if (m_cfg.hasRect) {
-        RECT r = m_cfg.rect;
-        HMONITOR mon = MonitorFromRect(&r, MONITOR_DEFAULTTONULL);
-        if (mon) {
-            MONITORINFO mi{ sizeof(mi) };
-            if (GetMonitorInfoW(mon, &mi)) {
-                RECT is{};
-                if (IntersectRect(&is, &r, &mi.rcWork)) usable = (is.right - is.left) >= 200;
-            }
+        saved = m_cfg.rect;
+        if (!m_cfg.restoreSize) {
+            saved.right  = saved.left + 1280;
+            saved.bottom = saved.top + 720;
+        }
+        haveSize = true;
+    }
+    bool usable = false;
+    if (m_cfg.restorePos) {
+        usable = haveSize;
+    } else {
+        // 居中：主显示器工作区中央（不管 ini 有没有记位置）
+        const int w = haveSize ? (int)(saved.right - saved.left) : 1280;
+        const int h = haveSize ? (int)(saved.bottom - saved.top) : 720;
+        POINT zero{ 0, 0 };
+        HMONITOR mon = MonitorFromPoint(zero, MONITOR_DEFAULTTOPRIMARY);
+        MONITORINFO mi{ sizeof(mi) };
+        if (mon && GetMonitorInfoW(mon, &mi)) {
+            const int wl = mi.rcWork.left, wt = mi.rcWork.top;
+            const int ww = mi.rcWork.right - wl, wh = mi.rcWork.bottom - wt;
+            const int l = wl + std::max(0, (ww - w) / 2);
+            const int t = wt + std::max(0, (wh - h) / 2);
+            saved = RECT{ l, t, l + w, t + h };
+            usable = true;
         }
     }
     if (usable) {
         WINDOWPLACEMENT wp{ sizeof(wp) };
         GetWindowPlacement(m_hwnd, &wp);
-        // ini 里存的一律是客户区（画面区）。窗口此刻还是有边框的标准窗口，
-        // 所以**有边框**要先换算成外框再交给 SetWindowPlacement，否则恢复出来的客户区小一圈。
-        // 无边框不能换算：无边框的外框就是客户区，加这一圈等于每开关一次就把窗口撑大 16×39，
-        // 攒几次就顶到工作区，回车一还原看着还是最大化（实测就是这个）。
-        RECT target = m_cfg.rect;
-        if (!m_cfg.borderless) AdjustRectByFrame(m_hwnd, target, true);
+        // ini 里存的一律是客户区（画面区）。窗口此刻是标准有边框窗口，
+        // 先换算成外框再交给 SetWindowPlacement，否则恢复出来的客户区小一圈。
+        RECT target = saved;
+        AdjustRectByFrame(m_hwnd, target, true);
+        // 智能贴边按「外框」夹：工作区边缘就是整扇窗（含标题栏/边框）的边，
+        // 所以贴到顶时标题栏完整可见，不会被工作区上沿吃掉一截。
+        HMONITOR mon = MonitorFromRect(&target, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{ sizeof(mi) };
+        if (mon && GetMonitorInfoW(mon, &mi)) {
+            const int w = target.right - target.left, h = target.bottom - target.top;
+            const int wl = mi.rcWork.left, wt = mi.rcWork.top;
+            const int ww = mi.rcWork.right - wl, wh = mi.rcWork.bottom - wt;
+            const int l = (w >= ww) ? wl - invL : std::clamp((int)target.left, wl - invL, wl + ww - w + invR);
+            const int t = (h >= wh) ? wt - invT : std::clamp((int)target.top, wt - invT, wt + wh - h + invB);
+            target = RECT{ l, t, l + w, t + h };
+        }
         wp.rcNormalPosition = target;
         wp.showCmd = m_cfg.maximized ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL;
         SetWindowPlacement(m_hwnd, &wp);
-        m_frameW = (int)(m_cfg.rect.right - m_cfg.rect.left);
-        m_frameH = (int)(m_cfg.rect.bottom - m_cfg.rect.top);
+        m_frameW = (int)(saved.right - saved.left);
+        m_frameH = (int)(saved.bottom - saved.top);
     }
     ShowWindow(m_hwnd, (usable && m_cfg.maximized) ? SW_SHOWMAXIMIZED : SW_SHOW);
     SyncFrameFromClient();   // 没 ini 时是上面的 1280×720；最大化时里面会跳过
-    // ini 里记着的无边框/全屏：摆好窗口再切，切的时候正好把"还原态"记成 ini 里的那份。
-    // 顺序有讲究：先无边框，再全屏，这样退出全屏时退回的是无边框而不是边框。
-    if (m_cfg.borderless) ToggleBorderless();
-    if (m_cfg.fullscreen) ToggleFullscreen();
+    // ini 里记着全屏：摆好窗口再切，切的时候正好把"还原态"记成 ini 里的那份。
     if (m_cfg.fullscreen) ToggleFullscreen();
 }
 
@@ -271,14 +325,28 @@ void App::StopRender() {
 
 double App::ViewSpan() const {
     double dur = m_player.Duration();
-    if (dur <= 0) return 1.0;
+    // 换片空窗/新片首帧未到：mpv 的 duration 还是 0，但 HUD 的 st.dur 已经回落到库里的缓存时长。
+    // 这里若直接返回 1.0，时间轴会在换片中途短暂变成"1 秒钟的视窗"（一格一帧、只有 fps 格），
+    // 等真实时长到了再跳回全片帧数——用户看到的"中间帧格数不一样"就是这条。视窗必须和 st.dur 同源。
+    if (dur <= 0.0) dur = m_openCacheDur.load();
+    if (dur <= 0.0) return 1.0;
     // 时间轴缩放倍率：1 = 全片铺满宽度；>1 = 只显示其中一段（滚轮在进度条上缩放）
     return dur / std::max(1.0, m_stretch.load());
 }
 
+// 侧边翻页箭头矩形：160×160·dpi，距左右边 50·dpi，画布（底栏以上）垂直居中。
+// 与 Hud::DrawSideArrows 的几何必须一致（命中区和画出来的是同一块）。
+HudRect App::SideArrowRect(int side) const {
+    const float d = m_dpi / 96.0f;
+    HudLayout L = m_hud.Compute((float)m_gfx.Width(), (float)m_gfx.Height(), d);
+    const float sz = 160.0f * d, margin = 50.0f * d;
+    const float top = std::round((L.bar.top - sz) * 0.5f);
+    const float left = (side < 0) ? margin : ((float)m_gfx.Width() - margin - sz);
+    return HudRect(left, top, left + sz, top + sz);
+}
 HudLayout App::LayoutForHit() {
     if (m_hudHidden) return HudLayout{};   // 底栏隐起来就等于不存在：那块地方归画面（可拖窗、可缩放）
-    return Hud::Compute((float)m_gfx.Width(), (float)m_gfx.Height(), m_dpi / 96.0f);
+    return m_hud.Compute((float)m_gfx.Width(), (float)m_gfx.Height(), m_dpi / 96.0f);
 }
 
 double App::OpenFps() const {
@@ -317,9 +385,10 @@ void App::StretchToSpan(double span, float anchorX) {
     float w = L.track.right - L.track.left;
     if (w <= 0) return;
 
-    // 最深保留 10 帧：任何长度的片子都能缩到「一格 = 一帧」
+    // 最深保留 [seek] max_frames 帧（默认 60）：任何长度的片子都能缩到「一格 = 一帧」
     const double f0 = OpenFps(); const double fps = f0 > 1.0 ? f0 : 25.0;
-    const double maxNs = std::clamp(dur * fps / 10.0, 1.0, 100000.0);
+    const double mf = (double)std::clamp(m_cfg.seekMaxFrames, 2, 500);
+    const double maxNs = std::clamp(dur * fps / mf, 1.0, 100000.0);
     const double minSpan = std::max(dur / maxNs, 1e-3);
 
     const double oldSpan = ViewSpan();
@@ -358,7 +427,8 @@ void App::ApplyZoom(float factor, float ax, float ay) {
         m_dirty = true;
         return;
     }
-    float W = (float)m_gfx.Width(), H = (float)m_gfx.Height();
+    const RECT cv = CanvasRect();
+    float W = (float)(cv.right - cv.left), H = (float)(cv.bottom - cv.top);
     float cx = W * 0.5f + m_ox;
     float cy = H * 0.5f + m_oy;
     float ncx = ax + (cx - ax) * (k1 / k0);
@@ -470,12 +540,11 @@ double App::EffectiveAspect() const {
     return ((rot == 90 || rot == 270) ? 1.0 / m_aspect : m_aspect);
 }
 
-// 比例锁只属于无边框窗口态：有边框是系统窗口，拖边就该像记事本一样随便拖，
-// 只有无边框那套「窗口跟着视频比例走」才需要锁。
+// 比例锁只属于窗口态（标准有边框窗口；最大化/全屏没有边界可拖）：
+// 拖边默认自由，按住 Shift 才锁视频比例。
 // 另两个豁免：最大化（没有边界可拖）、画面被缩放过（交给用户自由拖，HOME 复位再锁回来）。
 bool App::AspectLocked() const {
-    if (!m_borderless) return false;
-    if (!m_hwnd || IsZoomed(m_hwnd) || m_blMax) return false;
+    if (!m_hwnd || IsZoomed(m_hwnd) || m_fullscreen) return false;
     if (EffectiveAspect() <= 0.0) return false;
     return std::fabs(m_k.load() - 1.0f) < 1e-4f && std::fabs(m_ox.load()) < 0.5f &&
            std::fabs(m_oy.load()) < 0.5f;
@@ -496,8 +565,8 @@ static void FrameExtents(HWND hwnd, int& fx, int& fy) {
 }
 
 // 客户区矩形 ↔ 外框矩形（都是屏幕坐标），按当前 style/exstyle + DPI 换算。
-// clientToWindow=false 时是"外框 → 客户区"：ini 里记的永远是客户区，
-// 这样有边框存的是画面区、无边框存的是同一个画面区，重启不会因为边框厚度缩一圈。
+// clientToWindow=false 时是"外框 → 客户区"：ini 里记的永远是客户区（画面区），
+// 启动时再换回外框，不会因为边框厚度缩一圈。
 static void AdjustRectByFrame(HWND hwnd, RECT& r, bool clientToWindow) {
     const DWORD style = (DWORD)GetWindowLongPtrW(hwnd, GWL_STYLE);
     const DWORD ex = (DWORD)GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
@@ -540,10 +609,10 @@ void App::SetClientSizeKeepingCenter(int cw, int ch) {
 }
 
 // 画框基准 = 用户手上的客户区。只在"用户自己定过尺寸"的时刻同步：
-// 启动/ini 恢复之后、F11 换模式之后、手动拖完边之后。适配本身不改它。
+// 启动/ini 恢复之后、手动拖完边之后。适配本身不改它。
 void App::SyncFrameFromClient() {
     if (!m_hwnd) return;
-    if (IsZoomed(m_hwnd) || m_blMax) return;   // 最大化时客户区是整块工作区，不能当画框
+    if (IsZoomed(m_hwnd)) return;   // 最大化时客户区是整块工作区，不能当画框
     RECT cr{};
     if (!GetClientRect(m_hwnd, &cr)) return;
     const int w = (int)(cr.right - cr.left), h = (int)(cr.bottom - cr.top);
@@ -553,7 +622,7 @@ void App::SyncFrameFromClient() {
 }
 
 // 曾经的 FitWindowToVideo / ClampWindowIntoWork 已删除（2026-12-15）：
-// 窗口尺寸不再跟随视频比例。理由见 ToggleBorderless 上方注释。
+// 窗口尺寸不再跟随视频比例。
 
 void App::ResetView() {
     // 把画框归零：缩放、位移、旋转、翻转全回到"原样"。
@@ -580,10 +649,25 @@ void App::ClearFreeze() {
     m_freezeMpvOn = false;
 }
 
-// 「适配窗口」时的缩放比（1 视频像素 → s 屏幕像素）；0 = 还算不出来。
-// 「实际尺寸」= k 取 1/s：视频按原始像素铺开，窗口不动，超出画框的部分被裁掉。
-double App::FitScale() const {
+// 画面画布 = 客户区减掉实体底栏那一整块（底栏高由 Hud::Compute 算，现为三行 100·dpi（40+40+20））。
+// 底栏不再是浮在画面上的半透明层，而是占自己的一行：画面在画布内适配/缩放/平移，
+// 永远不会钻到进度板底下。Ctrl 隐藏底栏时画布长回整个客户区（画面随之按全高重新适配）。
+// 整个 App 里"画面多大"只有这一个入口，不许再直接拿 m_gfx 的宽高当画布。
+RECT App::CanvasRect() const {
     const int W = (int)m_gfx.Width(), H = (int)m_gfx.Height();
+    int barH = 0;
+    if (!m_hudHidden && W > 0 && H > 0) {
+        const HudLayout L = m_hud.Compute((float)W, (float)H, m_dpi / 96.0f);
+        barH = (int)std::lround(L.barH);
+    }
+    return RECT{ 0, 0, W, std::max(0, H - barH) };
+}
+
+// 「适配窗口」时的缩放比（1 视频像素 → s 屏幕像素）；0 = 还算不出来。
+// 「实际尺寸」= k 取 1/s：视频按原始像素铺开，画布不动，超出画框的部分被裁掉。
+double App::FitScale() const {
+    const RECT c = CanvasRect();
+    const int W = (int)(c.right - c.left), H = (int)(c.bottom - c.top);
     const int vw = m_vidW.load(), vh = m_vidH.load();
     const bool rot90 = (m_rot == 90 || m_rot == 270);
     const int rw = rot90 ? vh : vw, rh = rot90 ? vw : vh;
@@ -591,19 +675,21 @@ double App::FitScale() const {
     return std::min((double)W / rw, (double)H / rh);
 }
 
-// 时间轴最深跨度：一格 = 一帧，画面上大约留 10 帧。和 StretchToSpan 里的 clamp 同一套算法。
+// 时间轴最深跨度：一格 = 一帧，画面上大约留 [seek] max_frames 帧。和 StretchToSpan 里的 clamp 同一套算法。
 double App::MinSpanSeconds() const {
     const double dur = m_player.Duration();
     if (dur <= 0.0) return 0.0;
     const double f0 = OpenFps(); const double fps = f0 > 1.0 ? f0 : 25.0;
-    const double maxNs = std::clamp(dur * fps / 10.0, 1.0, 100000.0);
+    const double mf = (double)std::clamp(m_cfg.seekMaxFrames, 2, 500);
+    const double maxNs = std::clamp(dur * fps / mf, 1.0, 100000.0);
     return std::max(dur / maxNs, 1e-3);
 }
 
 // 位移边界，语义照 ImageBrowser\src\ImageBrowser.cpp:679-683
 // 画面比窗口多出来的那一半就是允许的位移极限；某一轴不比窗口大时该轴位移强制为 0（居中）
 void App::ClampPan() {
-    int W = (int)m_gfx.Width(), H = (int)m_gfx.Height();
+    const RECT c = CanvasRect();
+    int W = (int)(c.right - c.left), H = (int)(c.bottom - c.top);
     int vw = m_vidW.load(), vh = m_vidH.load();
     if (W <= 0 || H <= 0 || vw <= 0 || vh <= 0) { m_ox = 0.0f; m_oy = 0.0f; return; }
     bool rot90 = (m_rot == 90 || m_rot == 270);
@@ -621,7 +707,10 @@ void App::ClampPan() {
 // 目标矩形一律裁在窗口内，放大与平移全部用源矩形裁剪表达，
 // 不依赖驱动是否接受"超出输出面"的目标矩形。
 bool App::VideoPlacement(int vw, int vh, RECT& dst, RECT& src, RECT* full) {
-    int W = (int)m_gfx.Width(), H = (int)m_gfx.Height();
+    // 画布 = 客户区减实体底栏那一行（CanvasRect）。dst 裁在画布内，
+    // 所以画面永远不会画到进度板底下；居中、适配比例、位移边界也都是相对画布的。
+    const RECT c = CanvasRect();
+    int W = (int)(c.right - c.left), H = (int)(c.bottom - c.top);
     bool rot90 = (m_rot == 90 || m_rot == 270);
     int rw = rot90 ? vh : vw;
     int rh = rot90 ? vw : vh;
@@ -701,7 +790,7 @@ void App::RenderLoop() {
         }
 
         // 媒体锁从「读帧」一支持到「最后一笔绘制」。UI 线程的 PlayIndex() 在同一把锁里
-        // Close()（会 av_frame_free(m_current)），不互斥的话这边可能正在画已被释放的纹理。
+        // Close()/Open()（会换掉 mpv 目标纹理与播放状态），不互斥的话这边可能正在画旧纹理。
         // Present 之前显式放锁：Present(1,0) 要等垂直同步，压着锁会让按键最多晚一帧。
         std::unique_lock<std::mutex> media(m_mediaMtx);
         bool mpvDrew = false;
@@ -771,14 +860,24 @@ void App::RenderLoop() {
         // RenderMpv() 里的 mpv_render_context_update 已经把「这一帧」认领走了：
         // 这一轮若不呈现，这一帧就凭空消失，mpv 下一帧再追上来 —— 用户看到的就是
         // 「一顿、然后快进、又一堆」。m_dirty 只负责非视频的变化（HUD、鼠标、缩放）。
+        // 侧边悬停箭头：渲染线程每轮自己比对状态变化，变了才置脏重画（鼠标事件不再直接驱动重绘）。
+        {
+            const int want = m_sideHover.load();
+            if (want != m_sideShown) { m_sideShown = want; m_dirty = true; }
+        }
         const bool dirtyNow = m_dirty.exchange(false);
-        if (!mpvDrew && !dirtyNow) { Sleep(1); continue; }
+        // 【停等必须先解锁】下面两个 Sleep(1) 原来在 media 锁作用域里：暂停/静置时
+        // 渲染线程每轮「持锁睡 1ms → 解锁 → 立刻再抢锁」，UI 线程点 ◀/▶ 走 PlayIndex
+        // 卡在 m_mediaMtx 上抢不到，饿 0.5~7 秒 = Windows 把窗口标成"未响应"
+        // （符号栈实证：UI 停在 App.cpp:1174 mtx_do_lock，渲染线程停在 RenderLoop 的 SleepEx）。
+        // 停等期间不能占着媒体锁：放掉再睡，UI 随时能进来换片。
+        if (!mpvDrew && !dirtyNow) { media.unlock(); Sleep(1); continue; }
 
         // 上限 ~60 次呈现/秒，只约束「纯 UI 变化」；mpv 的帧一帧都不许丢。
         // Present(1,0) 自己就等垂直同步，播放中本来也到不了 60 次以上。
         static double lastPresent = 0.0;
         const double nowS = NowSeconds();
-        if (!mpvDrew && nowS - lastPresent < 1.0 / 62.0) { m_dirty = true; Sleep(1); continue; }
+        if (!mpvDrew && nowS - lastPresent < 1.0 / 62.0) { m_dirty = true; media.unlock(); Sleep(1); continue; }
         lastPresent = nowS;
 
         UINT W = m_gfx.Width(), H = m_gfx.Height();
@@ -906,6 +1005,7 @@ void App::RenderLoop() {
         if (st.dur > 0) pos = std::clamp(pos, 0.0, st.dur);
         st.pos = pos;
         st.fps = OpenFps();
+        st.speed = m_player.Speed();   // 第一行 » x1.0
         st.viewStart = m_viewStart;   // 缩放后视窗左端（1 倍时是 0 = 从片头铺起）
         st.viewSpan = ViewSpan();     // 视窗宽度：1 倍 = 全片，>1 倍 = 其中一段
         st.paused = m_pendingViewReset ? false : m_player.Paused();   // 换片空窗不算暂停（没在播也没停住）
@@ -928,8 +1028,10 @@ void App::RenderLoop() {
             }
         }
 
-        // 字幕：坐标系是**窗口客户区**，不是画面框。缩放/平移只作用于视频，字幕锚在窗口底部，
-// 字号也不随画面放大而变。只有内容变了（token 变）才重新上传纹理。
+        // 字幕：坐标系是**画面画布**（客户区减实体底栏那一行），不是画面框。
+        // 缩放/平移只作用于视频，字幕锚在画布底部，字号也不随画面放大而变。
+        // 底栏是实体的一行，字幕画在它上面、绝不会被它盖住；Ctrl 隐藏底栏时画布长回整窗，
+        // 字幕也跟着下移 40px 回到窗口底。只有内容变了（token 变）才重新上传纹理。
         if (m_r2dReady && m_player.Opened()) {
             std::lock_guard<std::mutex> lk(m_subMtx);
             // seek 之后 libass 里那些事件已经作废：解封装线程从关键帧重读，同一条 cue 会再喂一遍，
@@ -940,11 +1042,12 @@ void App::RenderLoop() {
             Player::SubChunk sc;
             while (m_player.PollSubtitle(sc)) m_sub.FeedAss(sc.startMs, sc.durMs, sc.line.c_str());
             m_sub.SetAdjust(m_subPx, m_subShift);   // Alt + - / Alt ↑↓ 的增量（屏幕像素）
-            // 字幕锚定窗口底部，**与进度板完全无关**：底栏是浮在画面上的浮层，
-            // 字幕的底距是它自己的常量（58px @96dpi），既不随 Ctrl 隐藏底栏而变，
-            // 也不随底栏高度改动而变（底栏已从 58 压到 40，这里故意仍是 58）。
+            // 字幕的底距是它自己的常量（58px @96dpi），量的是**画布底边**（= 底栏上沿）。
+            // 底栏高 100（40+40+20），所以字幕看起来在底栏上方 58px；底栏隐藏时画布底边就是窗口底，同样的 58。
+            const RECT cv = CanvasRect();
+            const int cvW = (int)(cv.right - cv.left), cvH = (int)(cv.bottom - cv.top);
             const int mb = (int)std::lround(58.0f * (m_dpi / 96.0f));
-            if (m_sub.Loaded() && W > 0 && H > 0 && m_sub.Render(pos, (int)W, (int)H, mb) && m_sub.Bw() > 0) {
+            if (m_sub.Loaded() && cvW > 0 && cvH > 0 && m_sub.Render(pos, cvW, cvH, mb) && m_sub.Bw() > 0) {
                 // 垂直位移在这里施加：libass 只给"屏幕高度百分比"，给不出 2px 一格，所以自己挪像素。
                 // 必须**在 Render 之后**取 By：Render 里画面尺寸一变就把 by_ 清零重算，
                 // 先取就是拿上一帧（旧窗口高度）的坐标去画新窗口——暂停时不会再重绘，
@@ -974,24 +1077,27 @@ void App::RenderLoop() {
                 m_player.SetSubStream(pick);
                 const std::string hdr = m_player.SubHeader();   // 内部锁 subMtx，必须在锁外取
                 std::lock_guard<std::mutex> lk(m_subMtx);
-                m_sub.BeginEmbedded(hdr, ts[pick].assScript, (int)m_gfx.Height());
+                m_sub.BeginEmbedded(hdr, ts[pick].assScript, (int)CanvasRect().bottom);
                 m_dirty = true;
             }
         }
 
         if (m_r2dReady && !m_hudHidden) m_hud.Draw((float)W, (float)H, st);
+        if (m_r2dReady) { const int side = m_sideHover.load(); if (side != 0 && m_k.load() <= 1.001f) m_hud.DrawSideArrows((float)W, (float)H, st.dpi, side, m_player.Opened()); }
         // F1 快捷信息：独立覆盖层，底栏隐藏时也照样显示（是"帮助"，不是进度板的一部分）
         if (m_r2dReady && m_help) {
             // 装不下就自动关板：开着看不见、Esc 还要多按一次，是多余的。
             // 窗口放大后不会自己再弹回来，要重新按 F1——这是有意的，板子不该自己长出来。
-            if (!m_hud.DrawHelp((float)W, (float)H, st.dpi)) { m_help = false; m_dirty = true; }
+            if (!m_hud.DrawHelp((float)W, (float)H, st.dpi, m_cfg.escKey, m_cfg.enterFullscreen, m_cfg.dblclickFullscreen)) { m_help = false; m_dirty = true; }
         }
 
         media.unlock();   // 绘制指令已全部入队；Present 等垂直同步时不再占着媒体锁
 
         // 只有播放中才吃垂直同步；静置/悬停用 Present(0,0)，与 VideoEditor
         // draw.cpp:1981 的 end_frame(a.playing) 同一策略
-        const bool vsync = m_player.Opened() && !m_player.Paused();
+        // 暂停时也用 Present(1,0) 跟垂直同步：0 间隔在窗口失焦/被遮挡时会把帧堆在 DWM 那边，
+        // 鼠标一动就 60 次/秒不停 Present，渲染线程卡在队列里；1 间隔天然限到 60Hz 并且让 DWM 按时取走。
+        const bool vsync = true;
         if (m_r2dReady) m_r2d.end_frame(vsync);
         else m_gfx.Present(vsync);
         if (mpvDrew) m_player.ReportSwap();   // 帧真进交换链了，mpv 才好算下一帧的节奏
@@ -1018,14 +1124,7 @@ void App::DoScreenshotInRender() {
         }
     }
 
-    // 2) 预览态（画面来自帧仓）走原路
-    VidFrameInfo fi{};
-    if (!m_player.CurrentTexture(fi)) return;
-    px.clear();
-    w = h = 0;
-    if (!m_gfx.CaptureVideoBGRA(fi.tex, fi.slice, fi.fmt, fi.w, fi.h, px, w, h,
-                                m_rot, m_flipH, m_flipV)) return;
-    SavePngBGRA(m_shotPath, px.data(), w, h);
+    // 2) 没有 mpv 画面（新片还没出首帧）就不截图
 }
 
 void App::OpenPath(const std::wstring& path) {
@@ -1115,8 +1214,6 @@ void App::PlayIndex(int idx, bool resume) {
         // 否则冻结帧会被立刻拉回 100%，画面会"跳"一下。
         m_pendingViewReset = true;
 
-        m_player.SetCacheMB(m_cfg.cacheMB);   // 帧仓预算与入仓尺寸都要在 Open 之前给
-        m_player.SetCachePx(m_cfg.cachePx);
         if (m_player.Open(m_files[idx], &m_gfx, &m_audio, startSec)) {
             opened = true;
             m_openWatch = NowSeconds();      // 异步开片：从这里开始计时，10 秒还没尺寸才算失败
@@ -1124,9 +1221,9 @@ void App::PlayIndex(int idx, bool resume) {
             m_player.SetMuted(m_muted);
             m_audio.SetMuted(m_muted);
             m_audio.SetPaused(false);
-            // 窗口比例锁的基准：视频源宽高比（换片只换基准，不挪窗口——连播时窗口每集跳一下没人受得了）
-            // 真实宽高常常要一两秒才从 mpv 出来；库里记过的就用它先顶上，无边框窗口能当场按比例收，
-            // 不用先按旧片的比例站一会儿再跳。文件换过（size/mtime 不一致）时 hasMeta 为假，不信缓存。
+            // 窗口比例锁（Shift+拖边）的基准：视频源宽高比（换片只换基准，不挪窗口）。
+            // 真实宽高常常要一两秒才从 mpv 出来；库里记过的就用它先顶上，不用等旧片的值。
+            // 文件换过（size/mtime 不一致）时 hasMeta 为假，不信缓存。
             const int vw = m_player.Width(), vh = m_player.Height();
             if (vw > 0 && vh > 0) m_aspect = (double)vw / (double)vh;
             else if (m_curRec.hasMeta && m_curRec.w > 0 && m_curRec.h > 0)
@@ -1157,7 +1254,7 @@ void App::PlayIndex(int idx, bool resume) {
 
     m_dirty = true;   // 标题固定为「VideoPlayer - ClassRonin」：换文件不再改窗口标题
 
-    // 窗口尺寸不再跟片子走：不管有边框还是无边框，换片一律不动窗口。
+    // 窗口尺寸不再跟片子走：换片一律不动窗口。
     // 尺寸只由三件事决定——用户拖边/拖角、最大化、全屏。
     // 这不只是口味问题：窗口尺寸一变，libplacebo 就按新分辨率重编一批 pass，
     // shadercache 会为每个尺寸长出一套文件，换片时画面还要跟着跳一下。
@@ -1200,7 +1297,7 @@ void App::CycleSubtitle() {
         {
             std::lock_guard<std::mutex> lk(m_subMtx);
             m_sub.BeginEmbedded(hdr, tracks[next].assScript,
-                                (int)m_gfx.Height());
+                                (int)CanvasRect().bottom);
         }
         // 换轨会 CloseSubCodec() 清掉解码器与已解包的字幕队列，而 libass 只认「喂进来的事件」：
         // 不补一次，得等到下一句台词才有字幕（实测这片能等好几分钟）。
@@ -1256,6 +1353,26 @@ void App::SeekByPercent(double pct, int sign) {
     m_dirty = true;
 }
 
+void App::StepSpeed(int dir) {
+    double s = m_player.Speed() + 0.1 * dir;
+    if (s < 0.1) s = 0.1;
+    m_player.SetSpeed(s);
+    m_dirty = true;
+}
+
+void App::BeginSpeedHold(int dir) {
+    m_speedHold = true;
+    m_speedDir = dir;
+    SetTimer(m_hwnd, 2, 400, nullptr);   // 先等 400ms 再开始连发
+    SetCapture(m_hwnd);
+}
+
+void App::EndSpeedHold() {
+    if (!m_speedHold) return;
+    m_speedHold = false;
+    KillTimer(m_hwnd, 2);
+}
+
 void App::TogglePause() {
     if (!m_player.Opened()) return;
     if (m_player.Eof()) {
@@ -1271,10 +1388,19 @@ void App::TogglePause() {
     m_dirty = true;
 }
 
-// 底栏显示/隐藏：只控制 UI 渲染层。进度照走、连下播照排、按键照收，
-// 隐藏时那块区域归还画面（LayoutForHit 返回无效 → 点击落到拖窗/缩放上）
+// 底栏显示/隐藏。底栏是实体的一行（不是浮层），所以隐藏 = 画布长回整个客户区，
+// 画面按新画布重新适配（k=1 仍是"适配画布"）。进度照走、连下播照排、按键照收。
+// 隐藏时命中区返回无效（LayoutForHit）→ 那块区域归画面，可拖窗/缩放/双击全屏。
 void App::ToggleHud() {
+    // 当前恰好在「实际尺寸」（1 视频像素 = 1 屏幕像素）时，画布一换 s 就变了，
+    // 记一下这个状态，切换后把 k 重新对准新画布的 1/s —— 否则右键的「实际尺寸 ↔ 适配」会认不出它。
+    const double sOld = FitScale();
+    const bool atActual = sOld > 0.0 && std::fabs(m_k.load() - (float)(1.0 / sOld)) <= 0.01f;
     m_hudHidden = !m_hudHidden;
+    if (atActual) {
+        const double sNew = FitScale();
+        if (sNew > 0.0) m_k = (float)(1.0 / sNew);
+    }
     if (m_hudHidden) {
         m_hoverBar = false;
         if (m_dragSeek) {   // 拖动中途隐藏底栏：先把预览收尾，否则 scrubbing 会一直挂着
@@ -1283,125 +1409,15 @@ void App::ToggleHud() {
         }
         m_dragSeek = false;
     }
+    ClampPan();   // 画布高度变了，位移边界跟着变
     m_dirty = true;
 }
 
 void App::ToggleMaximize() {
-    // 回车 = 最大化/还原。**不换外框**：无边框就仍在无边框里最大化（铺工作区，不盖任务栏），
-    // 全屏就在全屏里进出；只有本来就有边框时才交给系统那套有边框最大化。
+    // 最大化/还原（系统标准窗口）；全屏时先把全屏退掉。回车、双击切最大化时都走这里。
     if (m_fullscreen) { ToggleFullscreen(); m_dirty = true; return; }
-    if (m_borderless) {
-        // 无边框态：自己铺工作区/还原，样式一点不动（不换边框）
-        RECT wr{};
-        if (!GetWindowRect(m_hwnd, &wr)) return;
-        if (!m_blMax) {
-            MONITORINFO mi{ sizeof(mi) };
-            if (!GetMonitorInfoW(MonitorFromWindow(m_hwnd, MONITOR_DEFAULTTONEAREST), &mi)) return;
-            m_blMaxRestore = wr;
-            SetWindowPos(m_hwnd, nullptr, mi.rcWork.left, mi.rcWork.top,
-                         mi.rcWork.right - mi.rcWork.left, mi.rcWork.bottom - mi.rcWork.top,
-                         SWP_NOZORDER | SWP_NOACTIVATE);
-            m_blMax = true;
-        } else {
-            SetWindowPos(m_hwnd, nullptr, m_blMaxRestore.left, m_blMaxRestore.top,
-                         m_blMaxRestore.right - m_blMaxRestore.left,
-                         m_blMaxRestore.bottom - m_blMaxRestore.top,
-                         SWP_NOZORDER | SWP_NOACTIVATE);
-            m_blMax = false;
-        }
-        m_dirty = true;
-        return;
-    }
     ShowWindow(m_hwnd, IsZoomed(m_hwnd) ? SW_RESTORE : SW_MAXIMIZE);
     m_dirty = true;
-}
-
-// F11：边框 / 无边框。两种形态只换外框，**都不再跟随视频比例**：
-//   进无边框 → 保持当前客户区尺寸（只把外框换成 WS_POPUP，四边四角照样能拖）；
-//   回有边框 → 归位默认 1280×720（非最大化时），从此也不适配视频。
-// 以前"进无边框就按比例收一次"的做法，是让窗口替视频让位；现在反过来，
-// 窗口是用户的地盘，视频自己缩进画框里。
-void App::ToggleBorderless() {
-    if (m_fullscreen) { ToggleFullscreen(); return; }   // 全屏时按 F11：先退回窗口态，不叠两套状态
-    if (!m_borderless) {
-        WINDOWPLACEMENT pl{ sizeof(WINDOWPLACEMENT) };
-        if (!GetWindowPlacement(m_hwnd, &pl)) return;
-        m_savedPl = pl;
-        m_savedStyle = GetWindowLongPtrW(m_hwnd, GWL_STYLE);
-        m_savedExStyle = GetWindowLongPtrW(m_hwnd, GWL_EXSTYLE);
-
-        // 进无边框：保持"客户区"不变，不是保持外框。
-        // 保持外框会让客户区被边框厚度撑大 16×39（1280×720 → 1296×759），
-        // 而 FitWindowToVideo 的画框基准正是客户区——一进来基准就歪了。
-        RECT cr{};
-        GetClientRect(m_hwnd, &cr);
-        POINT tl{ 0, 0 };
-        ClientToScreen(m_hwnd, &tl);
-        SetWindowLongPtrW(m_hwnd, GWL_STYLE, WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN | WS_MINIMIZEBOX);
-        // 样式必须带上 WS_EX_ACCEPTFILES：DragAcceptFiles 打的正是这一位，
-        // 这里原本整体覆盖 exstyle，等于把"拖文件进来"的能力给抹了——无边框态收不到 WM_DROPFILES。
-        SetWindowLongPtrW(m_hwnd, GWL_EXSTYLE, WS_EX_APPWINDOW | WS_EX_ACCEPTFILES);
-        SetWindowPos(m_hwnd, HWND_TOP, tl.x, tl.y, cr.right - cr.left, cr.bottom - cr.top,
-                     SWP_FRAMECHANGED | SWP_NOACTIVATE);
-        m_borderless = true;
-        m_cfg.borderless = true;
-        // 从"有边框最大化"切过来：无边框下的最大化状态要接着算——
-        // rcNormalPosition 正是最大化之前的窗口矩形，记成还原目标，
-        // 这样回车还原回到那个矩形，而不是停在这个铺满工作区的大矩形上。
-        // 注意顺序：m_blMax 必须在 SyncFrameFromClient() 之前定下来。样式刚换成 WS_POPUP 时
-        // IsZoomed() 已经是假了，而客户区此刻是整块工作区——晚一步同步，画框基准就被写成
-        // 工作区尺寸，之后「适配视频」按它当短/长边算，窗口一开片就顶满屏，回车还原看着没变化
-        // （用户报的"还原仍然是最大化"就是这条链）。
-        if (pl.showCmd == SW_SHOWMAXIMIZED) {
-            m_blMax = true;
-            m_blMaxRestore = pl.rcNormalPosition;
-            // 从"有边框最大化"过来：有边框最大化时外框贴着工作区、客户区却少了边框那圈，
-            // 直接拿客户区当无边框窗口会小一圈（实测 1920×1017）。无边框最大化就是铺满工作区。
-            MONITORINFO mi{ sizeof(mi) };
-            if (GetMonitorInfoW(MonitorFromWindow(m_hwnd, MONITOR_DEFAULTTONEAREST), &mi))
-                SetWindowPos(m_hwnd, HWND_TOP, mi.rcWork.left, mi.rcWork.top,
-                             mi.rcWork.right - mi.rcWork.left, mi.rcWork.bottom - mi.rcWork.top,
-                             SWP_NOACTIVATE);
-        }
-        SyncFrameFromClient();   // 进无边框后客户区没变（上面保的就是客户区），画框基准照旧；最大化时里面会跳过
-    } else {
-        SetWindowLongPtrW(m_hwnd, GWL_STYLE, m_savedStyle);
-        SetWindowLongPtrW(m_hwnd, GWL_EXSTYLE, m_savedExStyle);
-        m_borderless = false;
-        m_cfg.borderless = false;
-        // 无边框态的最大化：退回"有边框最大化"，还原矩形就是最大化前那个；
-        // 不在最大化：退回边框就停在当前外框（无边框期间挪过/拖过边，不弹回原处）
-        if (m_blMax) {
-            m_savedPl.rcNormalPosition = m_blMaxRestore;
-            m_savedPl.showCmd = SW_SHOWMAXIMIZED;
-            m_blMax = false;
-        } else {
-            RECT wr{};
-            if (GetWindowRect(m_hwnd, &wr)) {
-                m_savedPl.rcNormalPosition = wr;
-                m_savedPl.showCmd = SW_SHOWNORMAL;
-            }
-        }
-        // 先按记下的摆放还回去（含最大化状态），再补一次 FRAMECHANGED 让边框立刻回来
-        SetWindowPlacement(m_hwnd, &m_savedPl);
-        SetWindowPos(m_hwnd, nullptr, 0, 0, 0, 0,
-                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
-        // 回到有边框 = 关掉"适配视频"：非最大化时窗口归位到默认 1280×720
-        if (!IsZoomed(m_hwnd) && !m_fullscreen) SetClientSizeKeepingCenter(1280, 720);
-        if (!IsZoomed(m_hwnd) && !m_fullscreen) { m_frameW = 1280; m_frameH = 720; }
-    }
-    m_dirty = true;
-}
-
-// 无边框是普通窗口态（不是最大化）：位置和尺寸是用户自己拖出来的，
-// 所以"切换前的摆放"要随时跟着当前外框走，否则 F11 退回边框、以及关窗写 ini 都会用回旧坐标。
-void App::SyncBorderlessPlacement() {
-    if (!m_borderless || m_fullscreen) return;
-    if (m_blMax || IsZoomed(m_hwnd)) return;   // 最大化中：还原矩形已经记着，别拿当前大矩形覆盖它
-    RECT wr{};
-    if (!GetWindowRect(m_hwnd, &wr)) return;
-    m_savedPl.rcNormalPosition = wr;
-    m_savedPl.showCmd = SW_SHOWNORMAL;   // 无边框没有最大化态（双击是全屏，走另一套）
 }
 
 // 双击：真全屏 = 无边框 + 铺满监视器的 rcMonitor（不是 rcWork，任务栏也盖住）+ 置顶。
@@ -1424,7 +1440,7 @@ void App::ToggleFullscreen() {
         m_fullscreen = true;
         m_cfg.fullscreen = true;
     } else {
-        // 退回全屏前的样子：如果之前是无边框窗口，退回的还是无边框（style 原样还回）
+        // 退回全屏前的样子（style / 摆放原样还回）
         SetWindowLongPtrW(m_hwnd, GWL_STYLE, m_fsStyle);
         SetWindowLongPtrW(m_hwnd, GWL_EXSTYLE, m_fsExStyle);
         m_fullscreen = false;
@@ -1487,12 +1503,12 @@ void App::OpenSubDialog() {
 
 LRESULT App::Handle(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
-    // 规格没有"无边框"这一条，窗口就是标准 WS_OVERLAPPEDWINDOW：
+    // 窗口就是标准 WS_OVERLAPPEDWINDOW（无边框/F11 已删，2026-12-17）：
     // 标题栏、边框、系统菜单、任务栏、双击标题栏最大化/还原全交给系统
     case WM_GETMINMAXINFO: {
         auto* mmi = (MINMAXINFO*)lp;
         mmi->ptMinTrackSize.x = 320;
-        mmi->ptMinTrackSize.y = 180;   // 与 WM_SIZING / FitWindowToVideo 的下限一致（原来这里是 200）
+        mmi->ptMinTrackSize.y = 180;   // 与 WM_SIZING 的下限一致
         return 0;
     }
 
@@ -1559,20 +1575,9 @@ LRESULT App::Handle(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return TRUE;
     }
 
-    // 手动拖边/挪位结束：用户自己定的客户区成为新的画框基准。适配只读它、不改它，
-    // 否则每适配一次就被"内接"缩一圈，连播几集窗口会一路缩水。
+    // 手动拖边/挪位结束：用户自己定的客户区成为新的画框基准。
     case WM_EXITSIZEMOVE: {
-        if (m_borderless && !IsZoomed(m_hwnd) && !m_blMax && !m_fullscreen) SyncFrameFromClient();
-        break;
-    }
-
-    // 任务栏的最小化/还原走 WM_SYSCOMMAND。无边框态是 WS_POPUP：
-    // 没有 WS_MINIMIZEBOX 时系统那套会把这个命令当无效直接丢掉（点了毫无反应），
-    // 所以这里自己接——样式位也一并补上，让任务栏的"最小化"项保持可用。
-    case WM_SYSCOMMAND: {
-        const UINT cmd = (UINT)(wp & 0xFFF0);
-        if (cmd == SC_MINIMIZE) { ShowWindow(hwnd, SW_MINIMIZE); return 0; }
-        if (cmd == SC_RESTORE)  { ShowWindow(hwnd, SW_RESTORE);  return 0; }
+        if (!m_fullscreen) SyncFrameFromClient();
         break;
     }
 
@@ -1582,12 +1587,7 @@ LRESULT App::Handle(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             m_newH = HIWORD(lp);
             m_pendingResize = true;
             m_dirty = true;
-            SyncBorderlessPlacement();   // 无边框下手拖边改大小，记下的摆放要跟着改
         }
-        return 0;
-
-    case WM_MOVE:
-        SyncBorderlessPlacement();       // 无边框下移窗同理
         return 0;
 
     case WM_DPICHANGED: {
@@ -1609,8 +1609,43 @@ LRESULT App::Handle(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_MOUSEACTIVATE: return MA_ACTIVATE;
 
+    case WM_TIMER:
+        if (wp == 1) {
+            KillTimer(hwnd, 1);
+            if (m_clickPending) {
+                m_clickPending = false;
+                TogglePause();
+            }
+        } else if (wp == 2 && m_speedHold) {
+            if (m_player.Opened()) StepSpeed(m_speedDir);
+            SetTimer(hwnd, 2, 100, nullptr);   // 按住连发：每 100ms 一档
+        }
+        return 0;
+
     case WM_MOUSEMOVE: {
         POINT p{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        // 侧边悬停翻页箭头：光标在画布（底栏以上）最左/最右 96·d 的竖条里就亮 ◀ / ▶。
+        // 拖拽/按住时不更新（避免拖窗时跟着窗口坐标乱闪）。
+        {
+            int side = 0;
+            if (!m_mmbDown && !m_lbDown && !m_dragPan && !m_dragSeek && m_k.load() <= 1.001f) {
+                const RECT cv = CanvasRect();
+                const int W = (int)(cv.right - cv.left);
+                const float zone = 210.0f * (m_dpi / 96.0f);
+                if (p.y >= cv.top && p.y < cv.bottom && p.x >= 0 && p.x < W) {
+                    if (p.x <= zone) side = -1;
+                    else if (p.x >= W - zone) side = +1;
+                }
+            }
+            // 只记状态，不在这里置脏位：由渲染线程逐轮比对变化后自己决定重画（鼠标移动风暴不再直接驱动重绘）。
+            if (side != m_sideHover.load()) m_sideHover = side;
+            if (side != 0) {
+                TRACKMOUSEEVENT tme{ sizeof(tme) };
+                tme.dwFlags = TME_LEAVE;
+                tme.hwndTrack = hwnd;
+                TrackMouseEvent(&tme);
+            }
+        }
         // 按住滚轮左右拖 = 平移时间轴（Blender view2d 的 VIEW2D_OT_pan）：
 // view_pan_apply_ex() 就是 `cur.xmin += dx; cur.xmax += dx`，两端一起移、跨度不变。
 // 内 容跟手走：往右拖，视窗往片头方向退（画面向右滑）。
@@ -1628,6 +1663,15 @@ LRESULT App::Handle(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
             }
             return 0;
+        }
+        if (m_lbDown && !m_dragPan && !m_winDragMoved) {
+            POINT cur{};
+            GetCursorPos(&cur);
+            if (std::abs(cur.x - m_dragOrigin.x) >= GetSystemMetrics(SM_CXDRAG) ||
+                std::abs(cur.y - m_dragOrigin.y) >= GetSystemMetrics(SM_CYDRAG)) {
+                m_winDragMoved = true;   // 越阈值 = 拖，不再算单击
+                if (!IsZoomed(hwnd) && !m_fullscreen) m_dragWin = true;
+            }
         }
         if (m_dragWin) {
             POINT cur{};
@@ -1665,13 +1709,6 @@ LRESULT App::Handle(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (overBar != m_hoverBar || (overBar && (int)m_hoverX != (int)p.x)) {
             m_hoverBar = overBar;
             m_hoverX = (float)p.x;
-            // 悬停预解：光标停在进度条上，就先把那一格解进仓。点下去时帧已经在仓里，
-            // 所以「点哪都是立刻」不是靠点得快，是靠点之前就到了。跳位器忙时它只记最后一格。
-            if (overBar) {
-                const double f0 = OpenFps(); const double fps = f0 > 1.0 ? f0 : 25.0;
-                const double t = std::round(TimeAtX((float)p.x) * fps) / fps;
-                m_player.PreviewPrefetch(t);
-            }
             m_dirty = true;   // 指针没跨像素就不重画：悬停提示只按像素变化刷新
         }
 
@@ -1682,31 +1719,9 @@ LRESULT App::Handle(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_MOUSELEAVE:
         m_hoverBar = false;
+        m_sideHover = 0;
         m_dirty = true;
         return 0;
-
-    // 无边框窗口没有非客户区，系统不会给"拖边改大小"的命中；这里自绘 8px 边缘：
-// 只有窗口态的无边框需要（全屏没有边界可拖，有边框交给系统）。
-// 最大化（有边框 IsZoomed / 无边框 m_blMax）时一律不给命中：最大化态没边界可拖。
-    case WM_NCHITTEST: {
-        if (!m_borderless || m_fullscreen || IsZoomed(hwnd) || m_blMax) break;
-        POINT cp{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
-        ScreenToClient(hwnd, &cp);
-        RECT cr{};
-        GetClientRect(hwnd, &cr);
-        const int b = 8;
-        const bool left = cp.x < b, right = cp.x >= cr.right - b;
-        const bool top = cp.y < b, bottom = cp.y >= cr.bottom - b;
-        if (top && left) return HTTOPLEFT;
-        if (top && right) return HTTOPRIGHT;
-        if (bottom && left) return HTBOTTOMLEFT;
-        if (bottom && right) return HTBOTTOMRIGHT;
-        if (left) return HTLEFT;
-        if (right) return HTRIGHT;
-        if (top) return HTTOP;
-        if (bottom) return HTBOTTOM;
-        break;
-    }
 
     case WM_LBUTTONDOWN: {
         SetFocus(hwnd);
@@ -1719,12 +1734,27 @@ LRESULT App::Handle(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             auto in = [&](const HudRect& r) {
                 return p.x >= r.left && p.x <= r.right && p.y >= r.top && p.y <= r.bottom;
             };
-            if (in(L.btnPrev)) {
-                StepFile(-1);
+            // ◀ ▶ 暂时隐藏闲置：L.btnPrev / L.btnNext 几何仍保留在 HudLayout 里，但不画也不接点击。
+            if (in(L.btnPlay)) {
+                TogglePause();
                 return 0;
             }
-            if (in(L.btnNext)) {
-                StepFile(+1);
+            if (in(L.speed)) {
+                // 点倍速数字：回 x1.0；已经在 1.0 就什么都不做（不脏帧、不调 mpv）
+                if (std::fabs(m_player.Speed() - 1.0) > 0.0005) {
+                    m_player.SetSpeed(1.0);
+                    m_dirty = true;
+                }
+                return 0;
+            }
+            if (in(L.btnSlow)) {
+                StepSpeed(-1);
+                BeginSpeedHold(-1);
+                return 0;
+            }
+            if (in(L.btnFast)) {
+                StepSpeed(+1);
+                BeginSpeedHold(+1);
                 return 0;
             }
             if (in(L.btnLoop)) {
@@ -1740,7 +1770,7 @@ LRESULT App::Handle(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 m_dirty = true;
                 return 0;
             }
-            // 下行进度条与上行时间轴是同一根轴：两处都能点击/拖动跳转（TimeAtX 只认 x）
+            // 第二行进度条与第三行时间轴同轴：两处都能点击/拖动跳转（TimeAtX 只认 x）
             if (in(L.track) || in(L.ruler)) {
                 m_dragSeek = true;
                 SetCapture(hwnd);
@@ -1755,29 +1785,47 @@ LRESULT App::Handle(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
 
-        // 左键按住画面：唯一允许「移动窗口」的组合 = 窗口没有最大化（有边框/无边框都一样，只要不是最大化态）
-        // + 画面没有缩放（k == 1）。其余一律不动窗口：
-        //   · 画面已缩放（任意窗口状态）→ 拖动是平移画面（Blender 语义），不是拖窗口
-        //   · 有边框最大化 / 无边框最大化 + 画面没缩放 → 什么都不做
+        // 侧边箭头：点中箭头 = 和底栏 ◀ ▶ 一样，上/下一个文件（不算画面单击、不进拖窗）
+        if (m_sideHover.load() != 0 && m_k.load() <= 1.001f) {
+            const int sd = m_sideHover.load();
+            const HudRect a = SideArrowRect(sd);
+            if (p.x >= a.left && p.x <= a.right && p.y >= a.top && p.y <= a.bottom) {
+                if (sd < 0) StepFile(-1); else StepFile(+1);
+                return 0;
+            }
+        }
+        // 画面已缩放（k > 1）→ 拖动是平移画面（Blender 语义），不是拖窗口，也不算单击。
+        // 画面未缩放：按下先记着，越过系统拖动阈值才算拖（只有非最大化/非全屏能拖窗）；
+        // 松手没拖 = 单击 → 等一个双击窗口期，没等到双击就播放/暂停。
         const bool viewZoomed = m_k > 1.001f;
-        // 无边框（F11）是"窗口态"，不是最大化：照样可以按住画面移窗；只有真全屏才拒绝
-        const bool winMax = IsZoomed(hwnd) || m_fullscreen || m_blMax;
-        if (!winMax && !viewZoomed) {
-            m_dragWin = true;
-            GetCursorPos(&m_dragOrigin);
-            GetWindowRect(hwnd, &m_winOrigin);
-            SetCapture(hwnd);
-        } else if (viewZoomed) {
+        if (viewZoomed) {
             m_dragPan = true;
             m_dragOrigin = p;
             m_originOx = m_ox;
             m_originOy = m_oy;
+            SetCapture(hwnd);
+        } else {
+            m_lbDown = true;
+            m_clickRevertTick = 0;
+            m_downTick = GetTickCount64();
+            m_winDragMoved = false;
+            m_clickPending = false;
+            KillTimer(hwnd, 1);
+            POINT cur{};
+            GetCursorPos(&cur);
+            m_dragOrigin = cur;
+            GetWindowRect(hwnd, &m_winOrigin);
             SetCapture(hwnd);
         }
         return 0;
     }
 
     case WM_LBUTTONUP: {
+        if (m_speedHold) {
+            EndSpeedHold();
+            ReleaseCapture();
+            return 0;
+        }
         const bool had = m_dragSeek || m_dragPan || m_dragWin;
         if (m_dragSeek) {
             // 松手补一次完整 seek：音频重置、字幕按新位置重解、时钟对齐
@@ -1785,8 +1833,23 @@ LRESULT App::Handle(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             m_scrubSec = -1.0;
             m_dirty = true;
         }
+        const bool hadDown = m_lbDown;
+        // 未缩放画面的单击 = 松手没拖 + 按住不足 500ms（按住 ≥500ms 视为「按住等待」，松手作废）
+        const bool click = m_lbDown && !m_winDragMoved && (GetTickCount64() - m_downTick) < 500;
+        m_lbDown = false;
+        m_winDragMoved = false;
         m_dragPan = m_dragWin = m_dragSeek = false;
-        if (had) ReleaseCapture();
+        if (had || hadDown) ReleaseCapture();
+        if (click) {
+            // 先等 dblclick_ms（[keys]，默认 300ms）：期间来了 WM_LBUTTONDBLCLK 就作废，否则到点才播放/暂停。
+            if (m_cfg.dblclickMs <= 0) {
+                TogglePause();   // 不等：立即响应；若这一下其实是双击的前半，WM_LBUTTONDBLCLK 会通知撤销
+                m_clickRevertTick = GetTickCount64();
+            } else {
+                m_clickPending = true;
+                SetTimer(hwnd, 1, (UINT)m_cfg.dblclickMs, nullptr);
+            }
+        }
         return 0;
     }
 
@@ -1798,34 +1861,82 @@ LRESULT App::Handle(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 m_player.EndScrub(m_scrubSec >= 0.0 ? m_scrubSec : m_player.Clock());
                 m_scrubSec = -1.0;
             }
+            if (m_speedHold) EndSpeedHold();
             m_dragPan = m_dragWin = m_dragSeek = false;
+            m_lbDown = false;
+            m_winDragMoved = false;
             m_dirty = true;
         }
         return 0;
 
     case WM_LBUTTONDBLCLK: {
+        {
+            POINT p2{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+            HudLayout L2 = LayoutForHit();
+            if (L2.valid && p2.y >= L2.bar.top && m_player.Opened()) {
+                auto in2 = [&](const HudRect& r) {
+                    return p2.x >= r.left && p2.x <= r.right && p2.y >= r.top && p2.y <= r.bottom;
+                };
+                if (in2(L2.btnPlay)) { TogglePause(); return 0; }
+                if (in2(L2.speed)) {
+                    if (std::fabs(m_player.Speed() - 1.0) > 0.0005) {
+                        m_player.SetSpeed(1.0);
+                        m_dirty = true;
+                    }
+                    return 0;
+                }
+                if (in2(L2.btnSlow)) { StepSpeed(-1); BeginSpeedHold(-1); return 0; }
+                if (in2(L2.btnFast)) { StepSpeed(+1); BeginSpeedHold(+1); return 0; }
+            }
+        }
+        // 侧边箭头上双击：免疫穿透到画面（不切全屏/最大化），第二下仍按箭头语义翻文件
+        {
+            POINT p{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+            HudLayout L0 = LayoutForHit();
+            if (!(L0.valid && p.y >= L0.bar.top) && m_k.load() <= 1.001f) {
+                for (int sd = -1; sd <= 1; sd += 2) {
+                    const HudRect a = SideArrowRect(sd);
+                    if (p.x >= a.left && p.x <= a.right && p.y >= a.top && p.y <= a.bottom) {
+                        if (m_clickPending) { m_clickPending = false; KillTimer(hwnd, 1); }
+                        m_clickRevertTick = 0;
+                        if (m_player.Opened()) { if (sd < 0) StepFile(-1); else StepFile(+1); }
+                        return 0;
+                    }
+                }
+            }
+        }
+        if (m_clickPending) { m_clickPending = false; KillTimer(hwnd, 1); }   // 双击来了：取消挂着的单击
+        // dblclick_ms=0（立即响应）时，前面那次松手已经切换过播放/暂停；双击来了 = 画面要换窗口态，
+        // 通知播放头把刚才那一次撤销（再切一次回去），双击只切窗口、不动播放状态。
+        if (m_clickRevertTick && GetTickCount64() - m_clickRevertTick <= (uint64_t)GetDoubleClickTime() + 100u) {
+            m_clickRevertTick = 0;
+            TogglePause();
+        } else {
+            m_clickRevertTick = 0;
+        }
         POINT p{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
         HudLayout L = LayoutForHit();
-        // 在轨道上双击：时间轴缩放归 1（回到全片铺满），不触发真全屏
-        if (L.valid && p.y >= L.bar.top && p.x >= L.track.left && p.x <= L.track.right) {
+        // 在轨道/时间轴行（第二、三行）双击：时间轴缩放归 1（回到全片铺满），不触发真全屏；
+            // 第一行按钮区（如播放/暂停）不属于轨道，双击不能重置进度板。
+        if (L.valid && p.y >= L.track.top && p.x >= L.track.left && p.x <= L.track.right) {
             m_stretch = 1.0;
             m_viewStart = 0.0;
             m_dirty = true;
             return 0;
         }
-        if (!(L.valid && p.y >= L.bar.top)) ToggleFullscreen();   // 双击 = 真全屏/还原
+        if (!(L.valid && p.y >= L.bar.top)) { if (m_cfg.dblclickFullscreen) ToggleFullscreen(); else ToggleMaximize(); }   // 双击：全屏/最大化（ini [keys] dblclick）
         return 0;
     }
 
     // 标题栏双击：有边框时双击标题 = 真全屏（不走系统的「最大化」）
     case WM_NCLBUTTONDBLCLK: {
-        if (SendMessageW(hwnd, WM_NCHITTEST, 0, lp) == HTCAPTION) { ToggleFullscreen(); return 0; }
+        if (SendMessageW(hwnd, WM_NCHITTEST, 0, lp) == HTCAPTION) { if (m_cfg.dblclickFullscreen) ToggleFullscreen(); else ToggleMaximize(); return 0; }
         break;
     }
 
     case WM_RBUTTONUP: {
         // 右键 = 「眼前这块东西」在两种状态之间来回：
-        //   底栏上：时间轴全片铺满  ←→  放大到上限（一格一帧，约 10 帧可见）
+        //   底栏上：时间轴全片铺满  ←→  放大到上限（一格一帧，约 max_frames 帧可见）
         //   画面上：适配窗口        ←→  实际尺寸（1 视频像素 = 1 屏幕像素，窗口不动）
         // 两者互不牵连：缩时间轴不会清掉画面缩放，反之亦然。
         POINT p{};
@@ -1848,13 +1959,14 @@ LRESULT App::Handle(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         } else {
             const double s = FitScale();
             const float kActual = s > 0.0 ? (float)(1.0 / s) : 1.0f;
-            // 已经在实际尺寸 → 回"适配窗口"；否则（含任意缩放态）→ 去实际尺寸
-            if (s > 0.0 && std::fabs(m_k - kActual) <= 0.01f) {
-                ResetView();
-            } else {
+            // 只有未缩放（k=1，适配窗口）→ 切到视频实际尺寸；
+            // 已缩放（含实际尺寸与任意滚轮缩放）→ 一律回"适配窗口"。
+            if (std::fabs(m_k.load() - 1.0f) <= 1e-4f) {
                 m_k = kActual;
                 m_ox = 0.0f;
                 m_oy = 0.0f;
+            } else {
+                ResetView();
             }
             m_dirty = true;
         }
@@ -1971,6 +2083,7 @@ LRESULT App::Handle(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             m_dirty = true;
             break;
         case VK_ESCAPE:
+            if (!m_cfg.escKey) break;   // ini [keys] esc=0：ESC 什么都不做
             // 帮助板开着时，Esc 只关帮助——人的惯性是"Esc 关掉眼前这块东西"，
             // 直接退程序等于把一次误按变成一次退出（片子进度全没了）。
             if (m_help) { m_help = false; m_dirty = true; break; }
@@ -1978,9 +2091,8 @@ LRESULT App::Handle(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             break;
         case VK_F3:  OpenMediaDialog(); break;
         case VK_F4:  OpenSubDialog(); break;
-        case VK_F11: ToggleBorderless(); break;   // 边框 / 无边框（写 ini）
         case VK_F12: RequestScreenshot(); break;
-        case VK_RETURN: case VK_SEPARATOR: ToggleMaximize(); break;
+        case VK_RETURN: case VK_SEPARATOR: if (m_cfg.enterFullscreen) ToggleFullscreen(); else ToggleMaximize(); break;
         // R / H / V：旋转、水平翻转、垂直翻转。三者都是「看画面」的操作，叠加生效。
         case 'R':
             m_rot = (m_rot + 90) % 360;   // 只转画面，不动窗口尺寸（适配只由手动拖边触发）
@@ -2079,30 +2191,16 @@ LRESULT App::Handle(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         // rcNormalPosition 就是还原后的矩形：最大化状态下关掉，下次仍以最大化开、还原时回到原尺寸。
         WINDOWPLACEMENT wp{ sizeof(wp) };
         if (m_fullscreen) {
-            // 全屏时窗口摆放是临时值，存进全屏前那块客户区（它自己可能就是无边框窗口的矩形）
+            // 全屏时窗口摆放是临时值，存进全屏前那块客户区
             m_cfg.rect = m_fsClient;
             m_cfg.hasRect = (m_cfg.rect.right > m_cfg.rect.left);
             m_cfg.maximized = (m_fsPl.showCmd == SW_SHOWMAXIMIZED);
-        } else if (m_borderless) {
-            // 无边框是普通窗口态：位置是用户拖出来的当前值，不是切 F11 之前的旧值。
-            // 但无边框也可能是「最大化」的（有边框最大化后按 F11，或回车），那个状态属于 m_blMax，
-            // 不写下去的话下次启动会掉成普通无边框窗口（实测过一次）。
-            // 无边框的外框就是客户区，所以下面两条都已经是"客户区矩形"。
-            SyncBorderlessPlacement();
-            if (m_blMax) {
-                m_cfg.rect = m_blMaxRestore;
-                m_cfg.hasRect = true;
-            } else {
-                m_cfg.hasRect = ClientRectOnScreen(hwnd, m_cfg.rect);
-            }
-            m_cfg.maximized = m_blMax;
         } else if (GetWindowPlacement(hwnd, &wp)) {
             m_cfg.rect = wp.rcNormalPosition;                 // 最大化时这是"还原后的外框"
             AdjustRectByFrame(hwnd, m_cfg.rect, false);       // 外框 → 客户区，ini 只存客户区
             m_cfg.hasRect = true;
             m_cfg.maximized = (wp.showCmd == SW_SHOWMAXIMIZED);
         }
-        m_cfg.borderless = m_borderless;
         m_cfg.fullscreen = m_fullscreen;
         m_cfg.loop = m_loop;
         m_cfg.muted = m_muted;

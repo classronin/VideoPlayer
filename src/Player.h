@@ -7,7 +7,6 @@
 #include "Common.h"
 #include "Gfx.h"
 #include "Mpv.h"
-#include "Store.h"
 
 extern "C" {
 #include "libavformat/avformat.h"
@@ -28,10 +27,11 @@ struct VidFrameInfo {
     double pts = 0;
 };
 
-// 播放引擎换成了 libmpv（解封装/解码/时钟/跳转/格式），这里只留下三件属于我们的东西：
-//   1) 帧仓 + 跳位读取器：点哪/悬停哪立刻出一格，mpv 没有等价物，它是手感唯一的来源；
-//   2) 内嵌字幕：独立一套 demux 只读字幕包（不再和画面抢同一个上下文），喂给 libass；
-//   3) 门面：App 还是照原样调这一组方法，内部怎么实现换了。
+// 播放引擎是 libmpv（解封装/解码/时钟/跳转/格式/画面全归它），这里只剩两件事：
+//   1) 内嵌字幕：独立一套 demux 只读字幕包，喂给 libass，由播放头 Clock() 驱动；
+//   2) 播放头：只认 mpv 真上屏的那一帧时间（事件线程推上来的 m_tp），以及换片/开合门面。
+// 旧版第二套“跳位器 + 帧仓”（FFmpeg D3D11VA 解码+GPU 缩放进仓）已整体拆除：
+// 画面早已只认 mpv，留着它只会在 UI 线程开容器/建解码器/解帧并 join 线程，制造 0.4~2.5s 卡顿。
 class Player {
 public:
     ~Player();
@@ -43,8 +43,6 @@ public:
     // 不是"开完再 seek"——后者第一帧必然是 0 秒那一格，用户会看见一次跳。
     bool Open(const std::wstring& path, Gfx* gfx, Audio* audio, double start = 0.0);
     void Close();
-    void SetCacheMB(int mb);
-    void SetCachePx(int px);
 
     bool Opened() const { return m_open.load(); }
     bool HasVideo() const { return m_vW > 0; }
@@ -66,10 +64,8 @@ public:
     // 现在只有一个来源：画面。播放/暂停只表达意图，真正走不走由画面决定 ——
     // 换片、起播、seek 落地、循环回绕都不需要任何标志去"归零"或"起步"。
     double Clock() const;
-    void Scrub(double sec);                // 拖动预览：只动跳位器与仓，不碰 mpv
+    void Scrub(double sec);                // 拖动预览：mpv 精确 seek 单飞跟手，不碰帧仓
     void EndScrub(double sec);             // 松手：mpv 精确跳一次，落地后画面交回 mpv
-    bool PreviewJump(double sec);
-    void PreviewPrefetch(double sec);
     void PumpScrubSeek();                  // 拖动中把 mpv 的精确 seek「单飞」地推到光标处
     bool Scrubbing() const { return m_scrubbing.load(); }
     // 拖动中（最近 150ms 内有移动）：只有这种时候才允许拿 mpv 的近似画面顶替精确格
@@ -108,15 +104,12 @@ public:
     void SnapshotMpv() { m_mpv.Snapshot(); }
     // 时长/帧率是异步到的（loadfile 现在不等它们）：渲染线程每帧问一次，到齐就停。
     void RefreshMeta();
-    // 宽高晚到时补算帧仓预算（RefreshMeta 内部调）
-    void SetupCache();
     // 这一格真进交换链之后再告诉 mpv「换过了」，它靠这个算下一帧什么时候该来。
     // 放在 render 之后立刻报也行，但那样它会提前算节奏；跟着 Present 走才准。
     void ReportSwap() { m_mpv.ReportSwap(); }
 
-    // 渲染线程：取预览帧（只认目标那一格）。没有可显示的就返回 false，画面停在上一张。
+    // 渲染线程每帧调一次：驱动字幕跟随播放头（画面全由 mpv 画，这里恒返回 false）。
     bool PollFrame(VidFrameInfo& out);
-    bool CurrentTexture(VidFrameInfo& out) const;
 
     const std::wstring& Path() const { return m_path; }
 
@@ -159,26 +152,13 @@ private:
     void CloseSubCodec();
     void DecodeSubPacket(AVPacket* pkt);
     void PumpSubs(double sec, bool force = false);   // 顺序往前读，读到 sec+2.5s 收手（每帧一小段）
-    void SubReseek(double sec);         // 摆到 sec-12s（字幕是事件，得补上跨关键帧的那句）
-    bool MakeHwDevice();
-    bool PutScaledFrame(AVFrame* f, double pts);
+    void SubReseek(double sec);         // 摆到 sec-3s（字幕是事件，得补上跨关键帧的那句）
 
     // ── 播放头 ─────────────────────────────────────────────────────────────
     double ClockLocked() const;        // 调用方必须已持 m_clockMtx
     void   SetClock(double sec);       // 把基准挪到 sec（同时作废"看见画面"的时刻：等新帧）
     void   OnFrameShown(double pts);   // 一帧真上屏：播放头挪过去，并刷新"看见画面"的时刻
-    void SetCurrent(const GpuFrame* f, double pts);
-    void DropCurrent();
-    void CacheSize(int sw, int sh, int& tw, int& th) const;
     double PtsToSec(AVStream* st, int64_t pts) const;
-
-    // ── 跳位读取器（第二套 demux + 解码器，独立线程）──
-    bool JumperOpen();
-    void JumperClose();
-    void JumperProc();
-
-    static constexpr double kBehindSec = 1.0;
-    static constexpr double kAheadFrames = 8.0;
 
     Mpv m_mpv;
     std::wstring m_path;
@@ -188,10 +168,8 @@ private:
     std::atomic<bool> m_metaDirty{ false };   // 时长/帧率还没到齐（异步 loadfile 的尾巴）
     std::atomic<bool> m_hasAudio{ false };
 
-    // 跳位器/解码共用的 D3D11 设备
-    AVBufferRef* m_hwDev = nullptr;
 
-    // 字幕专用解封装（自己一套，和画面/跳位器互不相干）
+    // 字幕专用解封装（自己一套，和画面互不相干）
     AVFormatContext* m_sfmt = nullptr;
     std::vector<SubStreamInfo> m_subStreams;
     std::atomic<int> m_subSel{ -1 };
@@ -245,31 +223,6 @@ private:
     double m_clockPts = 0.0;      // 基准位置（秒）
     double m_clockAt  = 0.0;      // 设基准那一刻的 NowSeconds()
     double m_lastFrameAt = 0.0;   // 上一帧真上屏的时刻（0 = 从没见过画面）
+    uint64_t m_tpSeen = 0;        // 渲染线程私有：已吃过的 Mpv::TimePosSeq()
 
-    // 帧仓
-    FrameStore m_store;
-    std::mutex m_mtx;
-    int m_cacheMB = 256;
-    int m_cachePx = 1280;
-    int m_capFrames = 24;
-    double m_behindSec = 1.0;
-    GpuFrame m_current;
-    std::mutex m_curMtx;
-    std::atomic<double> m_currentPts{ 0.0 };
-    std::atomic<bool> m_scaleBroken{ false };   // GPU 缩放进不了仓：退化成「只有 mpv 画面」
-
-    // 跳位读取器
-    AVFormatContext* m_jfmt = nullptr;
-    AVCodecContext*  m_jctx = nullptr;
-    int              m_jIdx = -1;
-    std::thread      m_jthread;
-    std::atomic<bool>     m_jquit{ false };
-    std::atomic<bool>     m_jpending{ false };
-    std::atomic<bool>     m_jbusy{ false };
-    std::atomic<double>   m_jtarget{ 0.0 };
-    std::atomic<double>   m_jlanded{ -1.0 };
-    std::atomic<uint64_t> m_jgen{ 0 };
-    std::atomic<double>   m_jsoft{ -1.0 };
-    std::mutex            m_jmtx;
-    std::condition_variable m_jcv;
 };

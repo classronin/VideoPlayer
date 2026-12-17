@@ -46,7 +46,8 @@ public:
     bool Opened() const { return m_loaded.load(); }
 
     double Duration() const;          // 秒；未就绪 0
-    double TimePos() const;           // 秒
+    double TimePos() const { return m_tp.load(); }   // 只读事件线程推上来的观察值：渲染线程绝不调同步 mpv API
+    uint64_t TimePosSeq() const { return m_tpSeq.load(); }   // time-pos 通知序号：每来一次观察值 +1
     double Fps() const { return m_fps.load(); }
     int    Width() const { return m_vw.load(); }
     int    Height() const { return m_vh.load(); }
@@ -121,8 +122,12 @@ private:
     std::atomic<int> m_vw{ 0 }, m_vh{ 0 };
     std::atomic<double> m_dur{ 0.0 };
     // time-pos / pause 由事件线程观察着写，谁也不许在渲染线程里同步问 mpv：
-    // mpv_get_property 要等 core 锁，core 正在 loadfile 时它能把渲染线程挂住几秒。
-    mutable std::atomic<double> m_tp{ 0.0 };   // mutable：TimePos() 是 const，但会顺手刷新这个缓存
+    // render.h 的 Threading 一节写得死：开了 ADVANCED_CONTROL 后渲染线程只能调
+    // mpv_render_* / 标明 render-safe 的函数；在里面调 mpv_get_property（同步、等 core 锁）
+    // 会把 mpv core 线程永久冻死，连带持 media 锁的渲染线程一起卡住（UI 下一次换片/点箭头
+    // 抢 media 锁 → "未响应"）。所以 TimePos() 只读原子 m_tp，由事件线程写。
+    mutable std::atomic<double> m_tp{ 0.0 };
+    std::atomic<uint64_t> m_tpSeq{ 0 };   // time-pos 每变一次 +1，渲染线程据此判断"新的一格到了"
     std::atomic<bool> m_pause{ false };
     // seek 门控：命令回复计数 + core 的 seeking 属性。两个都给，才是可靠的"在途"判据。
     std::atomic<int> m_pendingSeek{ 0 };

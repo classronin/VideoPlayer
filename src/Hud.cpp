@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cwchar>
 #include <string>
 #include <vector>
 
@@ -43,70 +45,94 @@ void Hud::SyncDpi(float dpi) {
     m_ruler.Init(m_r2d, dpi);
 }
 
-HudLayout Hud::Compute(float w, float h, float dpi) {
+// 按行高拟合字号：取 text_height <= band 的最大字号（无 Render2D 时按 0.78 估算）。
+static int FitRowSize(Render2D* r2d, float band, const wchar_t* face) {
+    if (!r2d) return std::max(1, int(std::lround(band * 0.78f)));
+    int best = 1;
+    const int limit = int(band * 2.0f) + 4;
+    for (int s = 1; s <= limit; ++s) {
+        if (float(r2d->text_height(s, face)) <= band) best = s;
+    }
+    return best;
+}
+
+HudLayout Hud::Compute(float w, float h, float dpi) const {
     HudLayout L;
     L.dpi = dpi;
     if (w < 120 || h < 60) return L;
 
-    // 两行底栏，总高 40·dpi（上行 20 + 下行 20）。
-    //   上行：◀ ▶ ｜ [ 当前时间 ——— 进度条 ——— 时间上限 ]
-    //   下行：循环 声音 ｜ 刻度线 + 刻度标签（时间轴）
-    // 用户要求两行对调：进度条在上、时间轴在下。左块的宽度仍按下行（循环/声音）算，
-    // 两行共用同一个 trackLeft/trackRight，播放头竖线才在上下两行落在同一列。
-    const float barH = 40.0f * dpi;
+    // 三行底栏，总高 100·dpi：第一行 40、第二行 40、第三行 20。
+    //   第一行：当前时间（贴左）｜« x1.0 »（倍速按钮+数值）｜播放/暂停（水平居中橙色）｜循环 声音（靠右）｜时间上限（贴右）
+    //   第二行：[进度条]（贯穿 pad..w-pad）
+    //   第三行：时间轴（网格 + 刻度标签 + 播放头，与进度条同左右边界）
+    const float barH = 100.0f * dpi;
     L.barH = barH;
     L.bar = HudRect(0, h - barH, w, h);
 
     const float pad = 10.0f * dpi;
-    const float btn = 18.0f * dpi;       // 点击区：两行各 20px，按钮 18 才点得准
-    const float yTop = h - 30.0f * dpi;   // 上行中心（进度框、两段时间、◀ ▶）
-    const float yBot = h - 10.0f * dpi;   // 下行中心（时间轴刻度带、循环、声音）
-    // 当前时间/时间上限同宽：框内左右两段等宽，进度条才是正中的一段。
-    const float timeW = 64.0f * dpi;
+    const float y1 = h - 80.0f * dpi;     // 第一行中心（40px 行：时间/倍速/播放暂停/循环/声音）
+    const float y2 = h - 40.0f * dpi;     // 第二行中心（40px 行：进度条）
+    const float y3 = h - 10.0f * dpi;     // 第三行中心（20px 行：时间轴）
+    const float row1 = 40.0f * dpi, row1Top = y1 - 20.0f * dpi, row1Bot = y1 + 20.0f * dpi;
+    const float row3 = 20.0f * dpi;
 
-    // 上行左块：只剩 ◀ ▶（当前时间已经挪进进度框）
-    float x = pad;
-    L.btnPrev = HudRect(x, yTop - btn * 0.5f, x + btn, yTop + btn * 0.5f);
-    x += btn + 4 * dpi;
-    L.btnNext = HudRect(x, yTop - btn * 0.5f, x + btn, yTop + btn * 0.5f);
+    // 字号全部按「满行高」拟合：第一行 40px、第三行 20px。
+    L.timeSize = FitRowSize(m_r2d, row1, nullptr);
+    L.symSize = FitRowSize(m_r2d, row1, nullptr);
+    L.iconSize = FitRowSize(m_r2d, row1, kIconFace);
+    // 第三行刻度数字：固定 16px（用户指定），不再按墨迹满行高放大。
+    L.rulerSize = std::max(1, int(std::lround(16.0f * dpi)));
 
-    // 下行左块：只剩循环、声音（两个时间都进了框）
-    float xb = pad;
-    L.btnLoop = HudRect(xb, yBot - btn * 0.5f, xb + btn, yBot + btn * 0.5f);
-    xb += btn + 6 * dpi;
-    L.btnMute = HudRect(xb, yBot - btn * 0.5f, xb + btn, yBot + btn * 0.5f);
-    xb += btn;
+    auto tw = [&](const std::wstring& s, int size, const wchar_t* face) -> float {
+        return m_r2d ? m_r2d->text_width(s, size, face) : float(size) * 0.6f * float(s.size());
+    };
+    const float spaceW = tw(L" ", L.timeSize, nullptr);
+    const float groupGap = 3.0f * spaceW;   // 当前时间 ↔ « x1.0 » 三格空；循环 ↔ 声音 同为三格空
+    const float timeW = std::ceil(std::max(tw(L"00:00:00", L.timeSize, nullptr),
+                                           tw(L"--:--:--", L.timeSize, nullptr))) + 2.0f * dpi;
+    const float symW = std::max(24.0f * dpi, tw(L"\u00AB", L.symSize, nullptr) + 6.0f * dpi);
+    const float speedW = tw(L"x1.0", L.timeSize, nullptr) + 4.0f * dpi;
+    const float iconW = std::max(40.0f * dpi, float(L.iconSize) + 8.0f * dpi);
 
-    // 进度框：把「当前时间 — 进度条 — 时间上限」整段包住（用户画的方括号就是这个边界）。
-    // 框 18·dpi 高、垂直居中于**上行**，左缘对齐下行左块的右缘（两行同轴），右端贴 pad。
-    const float frameL = xb + 6 * dpi;
-    const float frameR = std::round(w - pad);
-    L.frame = HudRect(frameL, yTop - 9 * dpi, frameR, yTop + 9 * dpi);
+    // 第一行：当前时间贴左 → 减速「«」→ 倍速数值「x1.0」→ 加速「»」
+    L.timeCur = HudRect(pad, row1Top, pad + timeW, row1Bot);
+    const float spL = L.timeCur.right + groupGap;
+    L.btnSlow = HudRect(spL, row1Top, spL + symW, row1Bot);
+    const float valL = L.btnSlow.right + 2.0f * dpi;
+    L.speed = HudRect(valL, row1Top, valL + speedW, row1Bot);
+    const float fastL = L.speed.right + 2.0f * dpi;
+    L.btnFast = HudRect(fastL, row1Top, fastL + symW, row1Bot);
 
-    // 框内内边距 5·dpi：两个时间分别贴框的内左缘 / 内右缘
-    const float fp = 5.0f * dpi;
-    L.timeCur = HudRect(frameL + fp, yTop - 9 * dpi, frameL + fp + timeW, yTop + 9 * dpi);
-    L.timeTotal = HudRect(frameR - fp - timeW, yTop - 9 * dpi, frameR - fp, yTop + 9 * dpi);
+    // 第一行中间：◀ ▶ 暂时闲置（几何照旧保留，不画不响应）；播放/暂停按底栏中线居中
+    const float btn = 40.0f * dpi;
+    const float centerW = btn * 2.0f + 4.0f * dpi;
+    const float cx0 = std::round(w * 0.5f - centerW * 0.5f);
+    L.btnPrev = HudRect(cx0, row1Top, cx0 + btn, row1Bot);
+    L.btnNext = HudRect(cx0 + btn + 4.0f * dpi, row1Top,
+                        cx0 + btn + 4.0f * dpi + btn, row1Bot);
+    const float pcx = std::round(w * 0.5f);
+    L.btnPlay = HudRect(pcx - iconW * 0.5f, row1Top, pcx + iconW * 0.5f, row1Bot);
 
-    // 进度条贯穿整个上行 —— 两个时间**在条里面**，一头一尾（用户原话：
-    // "把时间移到进度里"，`[00:00:10------02:00:00]` 而不是 `00:00:10[------]02:00:00`）。
-    // 所以轨道左右边界就是时间文字的左右外缘，中间不再被时间挤掉两段。
-    float trackLeft = std::round(L.timeCur.left);
-    float trackRight = std::round(L.timeTotal.right);
-    if (trackRight < trackLeft + 60 * dpi) trackRight = trackLeft + 60 * dpi;
-    // 轨道/刻度带落在整数设备像素上：刻度线是「整数 + 0.5」画的，进度填充是整数边，
-    // 两者共用同一个左边界才不会出现半个像素的错位（Blender 的 region 本身就是整数矩形）。
-    trackLeft = std::round(trackLeft);
-    trackRight = std::round(trackRight);
-    const float cyR = std::round(yTop);
-    // 进度条画 4·dpi 细条（用户："20px 视觉上一般，改回 4px"），但**命中区**仍是整行
-    // 20px：点/拖不需要精准戳到那 4 个像素。
-    L.track = HudRect(trackLeft, cyR - 10 * dpi, trackRight, cyR + 10 * dpi);
-    L.ruler = HudRect(trackLeft, yBot - 10 * dpi, trackRight, yBot + 10 * dpi);
+    // 第一行右组：循环、声音靠右排，时间上限贴最右边
+    const float rightEdge = std::round(w - pad);
+    L.timeTotal = HudRect(rightEdge - timeW, row1Top, rightEdge, row1Bot);
+    // 声音 ↔ 时间上限：三格空
+    float xr = L.timeTotal.left - groupGap;
+    L.btnMute = HudRect(xr - iconW, row1Top, xr, row1Bot);
+    // 循环 ↔ 声音：恢复原来的 2px 紧贴
+    xr = L.btnMute.left - 2.0f * dpi;
+    L.btnLoop = HudRect(xr - iconW, row1Top, xr, row1Bot);
+
+    // 第二行进度条 / 第三行时间轴：同一条左右边界，落在整数设备像素上
+    const float trackLeft = std::round(pad);
+    float trackRight = std::round(w - pad);
+    if (trackRight < trackLeft + 60.0f * dpi) trackRight = trackLeft + 60.0f * dpi;
+    L.track = HudRect(trackLeft, y2 - 20.0f * dpi, trackRight, y2 + 20.0f * dpi);   // 40px 行整行为命中区
+    L.frame = HudRect(trackLeft, y2 - 9.0f * dpi, trackRight, y2 + 9.0f * dpi);
+    L.ruler = HudRect(trackLeft, y3 - 10.0f * dpi, trackRight, y3 + 10.0f * dpi);
     L.valid = true;
     return L;
 }
-
 void Hud::TextAt(float x, float y, const std::wstring& s, int size, Color c,
                  const wchar_t* face) {
     if (!m_r2d || s.empty()) return;
@@ -142,6 +168,81 @@ void Hud::Icon(const HudRect& rc, const wchar_t* glyph, int size, Color c) {
     TextCenter(rc, glyph, size, c, kIconFace);
 }
 
+void Hud::DrawPlayPause(const HudRect& rc, bool paused, Color c) {
+    if (!m_r2d) return;
+    const float rowH = rc.bottom - rc.top;
+    const float cx = std::round((rc.left + rc.right) * 0.5f);
+    const float cy = std::round((rc.top + rc.bottom) * 0.5f);
+    if (paused) {
+        // 播放：实心右向三角，高度满整行
+        const float hh = rowH * 0.5f, hw = rowH * 0.40f;
+        const float x = cx + rowH * 0.04f;
+        m_r2d->tri(x + hw, cy, x - hw, cy - hh, x - hw, cy + hh, c);
+    } else {
+        // 暂停：加粗双竖线，高度满整行
+        const float bh = rowH;
+        const float bw = rowH * 0.17f;   // 竖线宽
+        const float gap = rowH * 0.18f;  // 两线间距
+        const float x0 = cx - gap * 0.5f - bw;
+        const float y0 = cy - bh * 0.5f;
+        m_r2d->rect(Rect{ std::round(x0), std::round(y0), std::round(bw), std::round(bh) }, c);
+        m_r2d->rect(Rect{ std::round(cx + gap * 0.5f), std::round(y0), std::round(bw), std::round(bh) }, c);
+    }
+}
+
+void Hud::StrokeSegment(float x0, float y0, float x1, float y1, float th, Color c) {
+    if (!m_r2d) return;
+    const float dx = x1 - x0, dy = y1 - y0;
+    const float len = std::sqrt(dx * dx + dy * dy);
+    if (len < 0.001f) return;
+    const float h = th * 0.5f;
+    const float nx = -dy / len * h, ny = dx / len * h;
+    m_r2d->tri(x0 + nx, y0 + ny, x1 + nx, y1 + ny, x0 - nx, y0 - ny, c);
+    m_r2d->tri(x1 + nx, y1 + ny, x1 - nx, y1 - ny, x0 - nx, y0 - ny, c);
+}
+
+void Hud::DoubleChevron(const HudRect& rc, int dir, Color c) {
+    if (!m_r2d) return;
+    const float rowH = rc.bottom - rc.top;
+    const float cx = std::round((rc.left + rc.right) * 0.5f);
+    const float cy = std::round((rc.top + rc.bottom) * 0.5f);
+    const float hh = rowH * 0.32f;           // 半高：整符约占行高 2/3
+    const float hw = rowH * 0.135f;
+    const float th = std::max(2.0f, rowH * 0.10f);
+    const float sep = rowH * 0.25f;
+    for (int k = -1; k <= 1; k += 2) {
+        const float sx = cx + k * sep * 0.5f;
+        const float apexX = sx + dir * hw;
+        const float tailX = sx - dir * hw;
+        StrokeSegment(apexX, cy, tailX, cy - hh, th, c);
+        StrokeSegment(apexX, cy, tailX, cy + hh, th, c);
+    }
+}
+
+
+// 实心三角箭头：不用字体图标（MDL2 那几个带竖线/空心），直接用三角形填充。
+void Hud::Tri(const HudRect& rc, int dir, float halfW, float halfH, Color c, bool outline, Color outCol) {
+    if (!m_r2d) return;
+    const float cx = std::round((rc.left + rc.right) * 0.5f);
+    const float cy = std::round((rc.top + rc.bottom) * 0.5f);
+    auto draw = [&](float hw, float hh, Color col) {
+        if (dir < 0) m_r2d->tri(cx - hw, cy, cx + hw, cy - hh, cx + hw, cy + hh, col);
+        else         m_r2d->tri(cx + hw, cy, cx - hw, cy - hh, cx - hw, cy + hh, col);
+    };
+    if (outline) draw(halfW + 1.0f, halfH + 1.0f, outCol);
+    draw(halfW, halfH, c);
+}
+
+// 倍速文字：x1.0 / x0.75 / x1.25（最多两位小数，去掉多余 0，至少保留一位小数）
+static std::wstring speed_label(double s) {
+    if (!(s > 0.01)) s = 1.0;
+    wchar_t buf[32];
+    swprintf(buf, 32, L"%.2f", s);
+    std::wstring t = buf;
+    while (t.size() > 1 && t.back() == L'0' && t[t.size() - 2] != L'.') t.pop_back();
+    return std::wstring(L"x") + t;
+}
+
 void Hud::Draw(float w, float h, const HudState& st) {
     if (!m_r2d) return;
     SyncDpi(st.dpi);
@@ -150,10 +251,9 @@ void Hud::Draw(float w, float h, const HudState& st) {
     if (!L.valid) return;
 
     const float dpi = st.dpi;
-    // 两行 40px 的密度：控件 16、图标 11、时间 11。字号再大就会顶到行边。
-    const int uiSize = int(std::lround(11.0f * dpi));
-    const int smallSize = int(std::lround(10.0f * dpi));
-    const int iconSize = int(std::lround(11.0f * dpi));
+    // 三行 100px（40+40+20）：第一行字体/图标/符号/数字与第三行刻度数字都按行高满格拟合。
+    const int uiSize = L.timeSize;
+    const int iconSize = L.iconSize;
 
     // 没有视频源 = 整个进度板关闭：只画灰的，不接收任何操作（App 层同步拒绝命中）
     const bool on = st.enabled;
@@ -166,107 +266,149 @@ void Hud::Draw(float w, float h, const HudState& st) {
                 Color{ 0, 0, 0, 140 });
     m_r2d->rect(Rect{ 0, h - L.barH, w, 1.0f }, Color{ 255, 255, 255, 15 });
 
-    // 进度条自己就是那条边界：不再额外套一个可见的框，否则又变成"线外面还有框"。
-    // 两个时间最后画（在轨道、播放头之上），压在条的两端。
-
-    // ◀ ▶ 与循环开关互不相干：循环只决定播完接不接下一个，翻页随时收
-    Icon(L.btnPrev, L"\xE892", iconSize, cFg);
-    Icon(L.btnNext, L"\xE893", iconSize, cFg);
-
-    const std::string cur = FormatTime(st.pos);
-    const std::string tot = st.dur > 0 ? FormatTime(st.dur) : "--:--:--";
-    const std::wstring wcur = Utf8ToWide(cur), wtot = Utf8ToWide(tot);
-    // 两个时间同一档白，靠位置区分"当前 / 上限"，不靠灰阶。
-    // 画在整条轨道的末端（轨道本身已经贯穿到时间外缘），所以它们在"进度里"，不在外面。
-    // 字号与字高不一定严格单调（字体回退会让某几档跳一下），所以整段扫完取最大的一档，
-    // 不提前 break。text_height 内部有缓存，扫一次之后每帧都是查表。
-    const int bandH = int(std::lround(L.track.bottom - L.track.top));
-    int timeSize = uiSize;
-    for (int s = uiSize; s <= uiSize * 3; ++s) {
-        if (m_r2d->text_height(s) <= bandH) timeSize = s;
-    }
-    const int textH = m_r2d->text_height(timeSize);
-    const float tyTime = std::round((L.track.top + L.track.bottom) * 0.5f - float(textH) * 0.5f);
-
-    // ---- 时间线：VideoEditor draw.cpp 的 draw_scrub / draw_playhead 原样调用
+    // ---- 第三行：时间轴（刻度带、网格、播放头都收在这一行；进度条已独占第二行）
     const double span = st.viewSpan > 0 ? st.viewSpan : (st.dur > 0 ? st.dur : 1.0);
     const double v0 = st.viewStart;
     const double fps = st.fps > 1.0 ? st.fps : 25.0;
     const float trackW = L.track.right - L.track.left;
 
     RulerGeom rg{};
-    // 刻度带（scrub）= 下行，网格区（lanes）= 上行：两行对调后时间轴整体挪到了下面。
-    // Ruler 内部按 min/max 取包围带，所以 lanes 在上、scrub 在下也能画出贯穿两行的竖线。
     rg.scrub = RRect(L.ruler.left, L.ruler.top, trackW, L.ruler.bottom - L.ruler.top);
-    rg.lanes = RRect(L.track.left, L.track.top, trackW, L.track.bottom - L.track.top);
+    rg.lanes = rg.scrub;   // 网格区与刻度带同为第三行：竖线/播放头不再穿进进度条那一行
     rg.pps = (float)((double)trackW / span);
     rg.scroll_t = v0;
+    rg.font_px = L.rulerSize;   // 第三行刻度数字按 20px 行高满格
 
     // 播放头钉在帧格上：VideoEditor 的播放头取的是「当前帧的时间」，一帧一跳、绝不连续滑。
-    // 时钟是连续秒，这里先量化到帧，否则会出现 1px 丝滑爬行，和刻度格的语义对不上。
     const double phFrame = std::round(st.pos * fps) / fps;
 
-    // 没开文件：没有时间轴，只留一条空轨道，不画刻度、不画播放头
+    // 没开文件：没有时间轴，只留空轨道，不画刻度、不画播放头
     const bool hasMedia = st.dur > 0.0;
 
     if (hasMedia) m_ruler.DrawScrub(rg, phFrame, fps);
 
+    // ---- 第二行：整行背景借用第三行时间轴同款深灰（scrub_back: 0x1d1d1d/110），
+    //      进度条本体 20·dpi 高垂直居中；空槽不再单独铺底，直接露出这层背景。
     auto mapX = [&](double t) -> float {
         return L.track.left + (float)((t - v0) / span) * trackW;
     };
     auto snapFill = [](float x) { return std::truncf(x); };
 
-    // 进度条：4·dpi 细条，垂直居中于上行（命中区仍是整行 20px，见 Compute）。
-    //   未播段 46/255 白，已播段高亮蓝。
     const float cy = (L.track.top + L.track.bottom) * 0.5f;
     const float xL = snapFill(L.track.left);
     const float xR = snapFill(L.track.right);
-    const float th = 2.0f * dpi;
-    m_r2d->rect(Rect{ xL, cy - th, xR - xL, th * 2.0f }, on ? Color{ 255, 255, 255, 46 } : Color{ 255, 255, 255, 18 });
-
-    const float px = snapFill(std::clamp(mapX(phFrame), L.track.left, L.track.right));
-    if (hasMedia && px > xL) m_r2d->rect(Rect{ xL, cy - th, px - xL, th * 2.0f }, cAccent);
-
-    // 播放头（Blender 的 stalk + 时间框 + tip）。时间框按用户要求去掉了：只留一根竖线，
-// 数字由左下角"当前时间"显示，不再在光标头上飘一个蓝框。
-    if (hasMedia) m_ruler.DrawPlayhead(rg, phFrame, fps, false);
-
-    // 暂停标记：播放头两侧各一根短竖线，暂停时可见，给按键一个明确回执
-    if (st.paused) {
-        for (float dx : { -6.0f, 6.0f }) {
-            m_r2d->rect(Rect{ px + (dx - 1.0f) * dpi, cy - 6.0f * dpi, 2.0f * dpi, 12.0f * dpi },
-                        cFg);
-        }
+    const float barH = 14.0f * dpi;   // 用户指定 14px，在 40px 行内垂直居中
+    const float barTop = std::round(cy - barH * 0.5f);
+    // 整行背景直接复用第三行时间轴同款（scrub_back + 竖网格线，位置/颜色/步长全同）
+    if (hasMedia) {
+        RulerGeom bg = rg;
+        bg.scrub = RRect(L.track.left, L.track.top, trackW, L.track.bottom - L.track.top);
+        bg.lanes = bg.scrub;
+        m_ruler.DrawTrack(bg, fps);
+    } else {
+        m_r2d->rect(Rect{ xL, L.track.top, xR - xL, L.track.bottom - L.track.top },
+                    Color{ 0x1d, 0x1d, 0x1d, 110 });
     }
 
-    // 两个时间压在进度条两端：轨道已经是贯穿的整条，时间是嵌在条里的数字，
-    // 因此放在轨道/播放头之后画，字盖住线，读起来是 `[00:00:10------02:00:00]`。
+    const float px = snapFill(std::clamp(mapX(phFrame), L.track.left, L.track.right));
+    if (hasMedia && px > xL) m_r2d->rect(Rect{ xL, barTop, px - xL, barH }, cAccent);
+
+    // 第二行进度头部：橙色竖线（1px 橙 + 1px 黑边，与第三行播放头同款），贯通第二行整行高度
+    if (hasMedia) {
+        const float ol = std::max(1.0f, std::round(dpi));
+        const float fx = std::floor(px);
+        m_r2d->rect(Rect{ fx - ol, L.track.top, 1.0f + 2.0f * ol, L.track.bottom - L.track.top },
+                    Color{ 0, 0, 0, 255 });
+        m_r2d->rect(Rect{ fx, L.track.top, 1.0f, L.track.bottom - L.track.top }, cAccent);
+    }
+
+    // 暂停标记：橙色播放头两侧各一根白色竖线，高度满整行（第二行 / 第三行同款，行高各自满格）
+    auto drawPauseBars = [&](float cx, float top, float bottom) {
+        for (float dx : { -6.0f, 6.0f }) {
+            m_r2d->rect(Rect{ std::floor(cx + (dx - 1.0f) * dpi), top, 2.0f * dpi, bottom - top }, cFg);
+        }
+    };
+
+    // 播放头：1px 竖线，落在第三行时间轴里（时间框按用户要求去掉）
+    if (hasMedia) m_ruler.DrawPlayhead(rg, phFrame, fps, false);
+
+    if (st.paused) {
+        drawPauseBars(px, L.track.top, L.track.bottom);   // 第二行：满 40px 行高
+        drawPauseBars(px, L.ruler.top, L.ruler.bottom);  // 第三行：满 20px 行高
+    }
+
+    // ---- 第一行：当前时间（贴左）｜« x1.0 »（加速减速按钮+数值）｜播放/暂停（居中橙色）｜循环 声音｜时间上限（贴右）
+    // ◀ ▶ 暂时闲置：L.btnPrev / L.btnNext 几何仍在，但不绘制、不接点击。
+
+    // 播放/暂停：按中线居中，橙色实心三角/加粗双竖线（无视频源时随底栏置灰）
+    DrawPlayPause(L.btnPlay, st.paused, on ? Accent() : OffSoft());
+
+    const std::string cur = FormatTime(st.pos);
+    const std::string tot = st.dur > 0 ? FormatTime(st.dur) : "--:--:--";
+    const std::wstring wcur = Utf8ToWide(cur), wtot = Utf8ToWide(tot);
+    // 字号与字高不一定严格单调（字体回退会让某几档跳一下）；Compute 已拟合为满行高。
+    const int timeSize = uiSize;
+    const int textH = m_r2d->text_height(timeSize);
+    const float tyTime = std::round((L.timeCur.top + L.timeCur.bottom) * 0.5f - float(textH) * 0.5f);
+
     TextOutlined(L.timeCur.left, tyTime, wcur, timeSize, cFg);
     {
         const float tw = m_r2d->text_width(wtot, timeSize);
         TextOutlined(L.timeTotal.right - tw, tyTime, wtot, timeSize, on ? Fg() : OffSoft());
     }
 
+    // 加速/减速按钮：« 减 0.1、» 加 0.1；符号按第一行行高满格；中间倍速数值居中
+    {
+        // 自制矢量双尖角：字体引号符号天生很小，按行高自绘才能满格
+        DoubleChevron(L.btnSlow, -1, cFg);
+        DoubleChevron(L.btnFast, +1, cFg);
+
+        const std::wstring wsol = speed_label(st.speed);
+        const bool normal = std::fabs(st.speed - 1.0) <= 0.0005;
+        const Color scol = !on ? OffSoft() : (normal ? Fg() : Accent());   // 常速白色，非 1.0 倍橙色
+        TextCenter(L.speed, wsol, timeSize, scol);
+    }
+
     // 循环 / 声音（关闭态一律灰，不因状态变色误导）
-    Icon(L.btnLoop, L"\xE8EE", iconSize, !on ? OffSoft() : (st.loop ? Accent() : Dim()));
+    // 循环图标按 MDL2 E8EE 的墨迹缩放：字号 30 时墨迹 30×30，与声音 E74F（35×30）同高
+    const int loopSize = std::max(1, int(std::lround(iconSize * 0.75f)));
+    Icon(L.btnLoop, L"\xE8EE", loopSize, !on ? OffSoft() : (st.loop ? Fg() : Dim()));
     Icon(L.btnMute, st.muted ? L"\xE74F" : L"\xE767", iconSize,
          !on ? OffSoft() : (st.muted ? Dim() : Fg()));
+}
 
-    // 悬停/按住拖动时不再弹跟随光标的时间气泡：只留播放头自己的时间框（DrawPlayhead）
+    // 左右侧边悬停的翻页箭头。
+void Hud::DrawSideArrows(float w, float h, float dpi, int side, bool enabled) {
+    if (!m_r2d || side == 0) return;
+    SyncDpi(dpi);
+    HudLayout L = Compute(w, h, dpi);
+    if (!L.valid) return;
+    const float d = dpi;
+    const float sz = 160.0f * d;
+    const float margin = 50.0f * d;
+    const float top = std::round((L.bar.top - sz) * 0.5f);   // 画布（底栏以上）垂直居中
+    const float left = (side < 0) ? margin : (w - margin - sz);
+    const float x = std::round(left), y = top;
+    Color col = enabled ? Color{ 255, 255, 255, 255 } : OffSoft();   // 白色
+    col.a = (uint8_t)(col.a * 75 / 100);   // 75% 透明
+    // 实心三角：橙填充、无描边（160×160 方块里约 0.56 宽 / 0.66 高）
+    const HudRect box(x, y, x + sz, y + sz);
+    Tri(box, side, 0.28f * sz, 0.33f * sz, col);
 }
 
 // F1 快捷信息。全部键位集中在这里，改键位时只改这两张表。
 // 返回 false = 这一帧一个字都没画（窗口小到连 0.5 倍都装不下）。
 // App 收到 false 就把 F1 关掉：开着却看不见，按 Esc 还要多按一次，是多余的。
-bool Hud::DrawHelp(float w, float h, float dpi) {
+bool Hud::DrawHelp(float w, float h, float dpi, bool escOn, bool enterFull, bool dblFull) {
     if (!m_r2d) return false;
 
     struct Row { const wchar_t* key; const wchar_t* desc; };
     // 左列：播放与文件；右列：画面与字幕
-    static const Row kLeft[] = {
+    Row kLeft[] = {
         { L"F1",       L"本页开关" },
-        { L"Esc",      L"关帮助 / 退出播放器" },
+        { L"Esc",      escOn ? L"关帮助 / 退出播放器" : L"已禁用（ini [keys] esc）" },
         { L"空格",     L"暂停 / 继续" },
+        { L"单击",     L"播放 / 暂停（画面未缩放）" },
         { L"← →",      L"退 / 进 0.05% 片长（ini 可改）" },
         { L"↑ ↓",      L"退 / 进 10% 片长（ini 可改）" },
         { L"A / Z",    L"上一个 / 下一个" },
@@ -276,9 +418,8 @@ bool Hud::DrawHelp(float w, float h, float dpi) {
         { L"F12",      L"截图（无损 PNG）" },
         { L"+ / -",    L"播放速度 ±0.1" },
         { L"Ctrl",     L"进度板显示 / 隐藏" },
-        { L"回车",     L"最大化 / 还原（不换外框）" },
-        { L"F11",      L"边框 / 无边框（都不改窗口尺寸）" },
-        { L"双击",     L"真全屏 / 还原" },
+        { L"回车",     enterFull ? L"真全屏 / 还原（ini 可改）" : L"最大化 / 还原（ini 可改）" },
+        { L"双击",     dblFull ? L"真全屏 / 还原（ini 可改）" : L"最大化 / 还原（ini 可改）" },
     };
     static const Row kRight[] = {
         { L"滚轮",     L"画面缩放" },
@@ -289,7 +430,7 @@ bool Hud::DrawHelp(float w, float h, float dpi) {
         { L"H",        L"水平翻转" },
         { L"V",        L"垂直翻转" },
         { L"HOME",     L"画面与速度归零" },
-        { L"画面右键", L"适配窗口 / 实际尺寸" },
+        { L"画面右键", L"未缩放→实际尺寸 / 已缩放→适配" },
         { L"底栏右键", L"全片铺满 / 放大到上限" },
         { L"Shift+拖边", L"锁视频比例（默认自由）" },
         { L"Alt + +",  L"字幕字号 +2px" },

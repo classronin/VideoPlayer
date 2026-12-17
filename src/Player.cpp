@@ -2,16 +2,6 @@
 #include "Audio.h"
 #include "Util.h"
 
-extern "C" {
-#include "libavutil/pixdesc.h"
-}
-
-static enum AVPixelFormat GetFormatCb(AVCodecContext*, const enum AVPixelFormat* fmt) {
-    for (const enum AVPixelFormat* p = fmt; *p != AV_PIX_FMT_NONE; ++p)
-        if (*p == AV_PIX_FMT_D3D11) return *p;
-    return fmt[0];
-}
-
 Player::~Player() {
     Close();
     // 常驻探测线程在这里收（程序退出/对象销毁才 join，运行中一个 join 都没有）
@@ -21,37 +11,11 @@ Player::~Player() {
     }
     m_probeCv.notify_all();
     if (m_probeThread.joinable()) m_probeThread.join();
-    if (m_hwDev) av_buffer_unref(&m_hwDev);   // Close 里故意留着，这里才放
-}
-
-void Player::SetCacheMB(int mb) {
-    m_cacheMB = mb < 32 ? 32 : (mb > 2048 ? 2048 : mb);
-}
-
-void Player::SetCachePx(int px) {
-    m_cachePx = px <= 0 ? 0 : (px < 320 ? 320 : (px > 7680 ? 7680 : px));
 }
 
 double Player::PtsToSec(AVStream* st, int64_t pts) const {
     if (!st || pts == AV_NOPTS_VALUE) return 0.0;
     return (double)pts * av_q2d(st->time_base);
-}
-
-// 用渲染设备本身那张 D3D11 设备建 hwdevice：跳位器解出来的纹理和 mpv 的画面同属一个设备，
-// VideoProcessor 直接能吃，不需要任何跨设备拷贝。
-bool Player::MakeHwDevice() {
-    if (m_hwDev) return true;
-    if (!m_gfx || !m_gfx->Dev()) return false;
-    AVBufferRef* ref = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_D3D11VA);
-    if (!ref) return false;
-    AVHWDeviceContext* dc = (AVHWDeviceContext*)ref->data;
-    AVD3D11VADeviceContext* dv = (AVD3D11VADeviceContext*)dc->hwctx;
-    ID3D11Device* dev = m_gfx->Dev();
-    dev->AddRef();
-    dv->device = dev;
-    if (av_hwdevice_ctx_init(ref) < 0) { av_buffer_unref(&ref); return false; }
-    m_hwDev = ref;
-    return true;
 }
 
 // ── 内嵌字幕轨 ───────────────────────────────────────────────────────────
@@ -400,8 +364,6 @@ bool Player::Open(const std::wstring& path, Gfx* gfx, Audio* audio, double start
     // 探完由 SubStreamsReady() 通知 App，自动补挂第一条内嵌轨。
     StartSubProbe(path);
 
-    MakeHwDevice();   // 失败只是跳位器不可用，mpv 那条路照走
-
     if (!m_mpv.Open(path, start)) { Close(); return false; }
 
     // 【不许把「宽高还没到」当成「打不开」】
@@ -414,7 +376,6 @@ bool Player::Open(const std::wstring& path, Gfx* gfx, Audio* audio, double start
     m_fps = m_mpv.Fps();
     m_hasAudio = false;      // 按策略：音频不参与（mpv 那边 aid=no）
     m_metaDirty = true;
-    if (m_vW > 0 && m_vH > 0) SetupCache();   // 尺寸已经在手上就先算，没到就等 RefreshMeta
 
     m_preview = false;
     m_previewPts = 0.0;
@@ -428,7 +389,6 @@ bool Player::Open(const std::wstring& path, Gfx* gfx, Audio* audio, double start
     m_subRefill = 0;
     m_subCursor = -1e18;
     m_subSel = -1;
-    m_scaleBroken = false;
     m_mpv.SetSpeed(1.0);
     m_mpv.SetPaused(false);
     m_mpv.SetLoop(m_loop.load());   // 换片后 loop-file 要重新套：否则第二部片开始就不再循环
@@ -438,20 +398,6 @@ bool Player::Open(const std::wstring& path, Gfx* gfx, Audio* audio, double start
     SetClock(start);
     m_open = true;
     return true;
-}
-
-// 帧仓预算与「后撤多少秒」都依赖视频尺寸，所以只能在宽高等到手之后算一次。
-void Player::SetupCache() {
-    if (m_vW <= 0 || m_vH <= 0) return;
-    int tw = 0, th = 0;
-    CacheSize(m_vW, m_vH, tw, th);
-    const long long fb = (long long)tw * th * 3 / 2;
-    const long long bytes = (long long)m_cacheMB << 20;
-    m_store.SetBudget(bytes);
-    m_capFrames = fb > 0 ? (int)std::clamp<long long>(bytes / fb, 8, 4000) : 24;
-    const double f = m_fps.load() > 1.0 ? m_fps.load() : 25.0;
-    const double avail = (double)m_capFrames - kAheadFrames - 2.0;
-    m_behindSec = std::min(kBehindSec, std::max(0.1, avail > 0 ? avail / f : 0.0));
 }
 
 void Player::RefreshMeta() {
@@ -464,7 +410,6 @@ void Player::RefreshMeta() {
             m_vH = h;
             if (m_duration <= 0.0) m_duration = m_mpv.Duration();
             if (m_fps <= 1.0) m_fps = m_mpv.Fps();
-            SetupCache();
             m_metaDirty = true;
         }
     }
@@ -483,8 +428,7 @@ void Player::Close() {
     m_subSel = -1;
     m_scrubWant = -1.0;
     m_scrubSent = -1.0;
-    StopSubProbe();      // 探测线程先收：它随时可能在写 m_sfmt / m_subStreams
-    JumperClose();
+    StopSubProbe();      // 探测线程先收：它随时可能在写 m_subStreams
 
     {
         std::lock_guard<std::mutex> rl(m_subReadMtx);
@@ -493,17 +437,7 @@ void Player::Close() {
         if (m_sfmt) avformat_close_input(&m_sfmt);
     }
     m_subReady = true;
-    // 注意：m_hwDev 故意不在这里释放。它只是「指向 Gfx 那张 D3D11 设备的 AVHWDeviceContext」，
-    // 换片时重建它要重新跑一遍 av_hwdevice_ctx_init（几十到几百毫秒，全在 UI 线程上），
-    // 频繁按 A/Z 时这段就是开片延迟的一部分。设备本身归 Gfx，Player 活着它就活着。
-    // 真正的释放在 ~Player 里。
     m_mpv.Close();
-
-    {
-        std::lock_guard lk(m_mtx);
-        m_store.Clear();
-    }
-    DropCurrent();
 
     m_vW = m_vH = 0;
     m_duration = 0.0;
@@ -567,9 +501,18 @@ void Player::SetClock(double sec) {
 }
 
 void Player::SetPaused(bool v) {
+    // 先固化当前播放头位置：暂停时停在当前帧；恢复播放时从这一格起步。
+    const double cur = Clock();
     m_preview = false;      // 恢复播放：位置归 mpv
     m_waitMpv = -1.0;
     m_scrubWant = -1.0;
+    SetClock(cur);
+    if (!v) {
+        // 恢复播放后，在 mpv 真画出新帧之前禁止外推：否则会拿暂停/拖动那段时间
+        // 把播放头先甩到前面，等第一帧到达再跳回起点（帧级缩放下尤其刺眼）。
+        std::lock_guard<std::mutex> lk(m_clockMtx);
+        m_lastFrameAt = -1e9;   // 等 OnFrameShown 重新点亮"看见画面"
+    }
     m_paused = v;
     m_mpv.SetPaused(v);
 }
@@ -691,10 +634,23 @@ bool Player::RenderMpv() {
     // 这一帧真上屏了 → 播放头挪到它的时间上（这就是它唯一的信息来源）。
     // 没有 drew 的那一轮，播放头什么都不会发生：它看不见画面，就走不了。
     //
-    // 拖动中不读这一帧的时间：此刻播放头锁在光标上（ClockLocked 的 m_scrubbing 分支），
-    // 这一格时间没人要；而 TimePos 要问 mpv core 要答案，拖动时 core 正在做精确 seek，
-    // 每帧问一次就变成「一帧能画、一帧等回话」——拖动观感会一半丝滑一半卡。
-    if (drew && !Scrubbing()) OnFrameShown(m_mpv.TimePos());
+    // 【时间只读事件线程推上来的观察值（Mpv::TimePos），渲染线程一次同步 mpv API 都不调：
+    //  render.h 写明开了 ADVANCED_CONTROL 后渲染线程调 mpv_get_property 会把 core 永久死锁。
+    //  mpv 在每个视频帧入队时发 TICK 推 time-pos（video.c），EventProc 写 m_tp + m_tpSeq。】
+    //  - drew：画面真上屏 → 记"看见画面"；
+    //  - seq 变了（通知可能比画面晚一两毫秒到）：不靠下一帧，这一轮就补上准确的那一格。
+    // 拖动/精确 seek 在途（Scrubbing / m_preview）时不吃 mpv 的中间值：播放头锁在目标格。
+    if (!Scrubbing() && !m_preview.load()) {
+        const uint64_t seq = m_mpv.TimePosSeq();
+        if (seq != m_tpSeen) {
+            m_tpSeen = seq;
+            const double t = m_mpv.TimePos();
+            if (t > 0.0) OnFrameShown(t);
+            else if (drew) OnFrameShown(0.0);   // 新片第一格 time-pos 还是 0：只刷新"看见画面"的时刻
+        } else if (drew) {
+            OnFrameShown(m_mpv.TimePos());      // 时间没变（同一格/暂停重画）：只续 m_lastFrameAt
+        }
+    }
 
     const double want = m_waitMpv.load();
     if (want >= 0.0) {
@@ -709,225 +665,12 @@ bool Player::RenderMpv() {
     return drew;
 }
 
-// 帧仓不再参与画面：拖动/跳位全部由 mpv 的精确 seek 出帧（见 Scrub/PumpScrubSeek）。
-// 保留这个入口只为推进字幕（PumpSubs 要跟着 Clock 走）。
+// 画面全归 mpv。这个入口只剩一件事：每帧让字幕跟播放头走。
+// （旧版帧仓/跳位器已拆：SetCurrent 从未被调用，留下它只会让悬停进度条在 UI 线程重开
+//  第二套 FFmpeg 容器+解码器并在换片时 join，制造 0.4~2.5s 的卡顿。）
 bool Player::PollFrame(VidFrameInfo& out) {
     (void)out;
     if (!m_open.load() || m_vW <= 0) return false;
-    // 字幕只跟播放头：播放头到点，那一句就出来（它自己不会被 mpv 的 time-pos 牵着走）。
     PumpSubs(Clock());
     return false;
-}
-
-bool Player::CurrentTexture(VidFrameInfo& out) const {
-    std::lock_guard lk(const_cast<Player*>(this)->m_curMtx);
-    if (!m_current.tex) return false;
-    out.tex = m_current.tex;
-    out.slice = m_current.slice;
-    out.fmt = m_current.fmt;
-    out.w = m_current.w;
-    out.h = m_current.h;
-    out.pts = (double)m_currentPts;
-    return true;
-}
-
-// ── 帧仓 ────────────────────────────────────────────────────────────────
-void Player::CacheSize(int sw, int sh, int& tw, int& th) const {
-    tw = sw > 0 ? sw : 2;
-    th = sh > 0 ? sh : 2;
-    int want = m_cachePx;
-    if (want <= 0 && m_gfx && m_gfx->Width() > 0) want = (int)m_gfx->Width();
-    if (want > 0 && tw > want) {
-        const double k = (double)want / (double)tw;
-        tw = want & ~1;
-        th = (int)std::lround((double)sh * k) & ~1;
-    }
-    if (tw < 2) tw = 2;
-    if (th < 2) th = 2;
-}
-
-bool Player::PutScaledFrame(AVFrame* f, double pts) {
-    if (!f) return false;
-    if (f->format != AV_PIX_FMT_D3D11 || !f->data[0] || !m_gfx) { av_frame_free(&f); return true; }
-
-    auto* src = reinterpret_cast<ID3D11Texture2D*>(f->data[0]);
-    const UINT slice = (UINT)(uintptr_t)f->data[1];
-    DXGI_FORMAT sfmt = DXGI_FORMAT_NV12;
-    if (f->hw_frames_ctx) {
-        auto* hf = (AVHWFramesContext*)f->hw_frames_ctx->data;
-        if (hf && hf->sw_format == AV_PIX_FMT_P010) sfmt = DXGI_FORMAT_P010;
-    }
-    int tw = 0, th = 0;
-    CacheSize(f->width, f->height, tw, th);
-
-    int cw = tw, chh = th;
-    ID3D11Texture2D* scaled = m_gfx->ScaleNV12(src, slice, sfmt, f->width, f->height, tw, th, &cw, &chh);
-    av_frame_free(&f);
-    if (!scaled) { m_scaleBroken = true; return true; }
-
-    GpuFrame g;
-    g.tex = scaled;
-    g.slice = 0;
-    g.fmt = (cw != tw) ? sfmt : DXGI_FORMAT_NV12;
-    g.w = cw;
-    g.h = chh;
-
-    std::lock_guard lk(m_mtx);
-    if (!m_open.load()) { g.Release(); return false; }
-    m_store.Put(g, pts);
-    return true;
-}
-
-void Player::SetCurrent(const GpuFrame* f, double pts) {
-    if (!f || !f->tex) return;
-    f->tex->AddRef();
-    std::lock_guard lk(m_curMtx);
-    m_current.Release();
-    m_current = *f;
-    m_currentPts = pts;
-}
-
-void Player::DropCurrent() {
-    std::lock_guard lk(m_curMtx);
-    m_current.Release();
-}
-
-// ── 跳位读取器 ───────────────────────────────────────────────────────────
-// 交互路径上不再有 seek：点哪儿、悬停哪儿，都只把「位置」交给这一路，它自己定位、
-// 从关键帧解到目标、帧直接进仓。mpv 那边一帧都不用等。
-bool Player::JumperOpen() {
-    if (m_jctx) return true;
-    if (m_path.empty() || !m_hwDev || !m_gfx) return false;
-
-    std::string u8 = WideToUtf8(m_path);
-    if (avformat_open_input(&m_jfmt, u8.c_str(), nullptr, nullptr) < 0) { m_jfmt = nullptr; return false; }
-    // 这里跑在 UI 线程（悬停/拖动进度条会走到 PreviewJump）：分析上限必须压住。
-    // 默认 find_stream_info 会为"认清流"读好几 MB / 好几秒码流，4K 大 mkv 上就是一次
-    // 一两百毫秒的 UI 停顿——鼠标一动就拖一下，看起来就是"沙漏闪一下"。
-    // 跳位只要视频流的尺寸/时间基，不需要完整分析，压到和字幕探测同一档。
-    m_jfmt->probesize = 256 * 1024;
-    m_jfmt->max_analyze_duration = AV_TIME_BASE / 4;
-    if (avformat_find_stream_info(m_jfmt, nullptr) < 0) { avformat_close_input(&m_jfmt); return false; }
-    m_jIdx = av_find_best_stream(m_jfmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
-    if (m_jIdx < 0) { avformat_close_input(&m_jfmt); return false; }
-
-    AVStream* st = m_jfmt->streams[m_jIdx];
-    const AVCodec* c = avcodec_find_decoder(st->codecpar->codec_id);
-    if (!c) { avformat_close_input(&m_jfmt); return false; }
-    m_jctx = avcodec_alloc_context3(c);
-    if (!m_jctx) { avformat_close_input(&m_jfmt); return false; }
-    if (avcodec_parameters_to_context(m_jctx, st->codecpar) < 0) { JumperClose(); return false; }
-    m_jctx->hw_device_ctx = av_buffer_ref(m_hwDev);
-    m_jctx->get_format = GetFormatCb;
-    m_jctx->pkt_timebase = st->time_base;
-    m_jctx->extra_hw_frames = 4;
-    if (avcodec_open2(m_jctx, c, nullptr) < 0) { JumperClose(); return false; }
-
-    m_jlanded = -1.0;
-    m_jquit = false;
-    m_jsoft = -1.0;
-    if (!m_jthread.joinable()) m_jthread = std::thread(&Player::JumperProc, this);
-    return true;
-}
-
-void Player::JumperClose() {
-    m_jquit = true;
-    m_jcv.notify_all();
-    if (m_jthread.joinable()) m_jthread.join();
-    if (m_jctx) avcodec_free_context(&m_jctx);
-    if (m_jfmt) avformat_close_input(&m_jfmt);
-    m_jIdx = -1;
-    m_jbusy = false;
-    m_jpending = false;
-}
-
-bool Player::PreviewJump(double sec) {
-    if (!JumperOpen()) return false;
-    m_jtarget = sec;
-    m_jgen.fetch_add(1);
-    m_jpending = true;
-    m_jcv.notify_all();
-    return true;
-}
-
-void Player::PreviewPrefetch(double sec) {
-    if (m_jbusy.load() || m_jpending.load()) { m_jsoft = sec; return; }
-    if (m_jlanded.load() >= 0.0) {
-        const double fps = m_fps.load() > 1.0 ? m_fps.load() : 25.0;
-        if (std::fabs(sec - m_jlanded.load()) <= 2.0 / fps) return;   // 这一格已经在仓里
-    }
-    PreviewJump(sec);
-}
-
-void Player::JumperProc() {
-    AVPacket* pkt = av_packet_alloc();
-    double cur = -1e18;
-    while (!m_jquit) {
-        {
-            std::unique_lock<std::mutex> lk(m_jmtx);
-            m_jcv.wait_for(lk, std::chrono::milliseconds(50), [&] {
-                return m_jquit.load() || m_jpending.load();
-            });
-            if (m_jquit) break;
-            if (!m_jpending) continue;
-            m_jpending = false;
-        }
-
-        const double tgt = m_jtarget.load();
-        const uint64_t gen = m_jgen.load();
-        const double fps = m_fps.load() > 1.0 ? m_fps.load() : 25.0;
-        const double fdur = 1.0 / fps;
-        m_jbusy = true;
-
-        // 顺解走不走得到：走得到就接着往前走，别定位（拖动、逐格前后走都落在这条上）
-        const bool canWalk = cur > -1e17 && tgt >= cur - fdur * 1.5 && tgt <= cur + 1.5;
-        if (!canWalk) {
-            const int64_t ts = (int64_t)(tgt * AV_TIME_BASE);
-            const int r = avformat_seek_file(m_jfmt, m_jIdx, INT64_MIN, ts, INT64_MAX, AVSEEK_FLAG_BACKWARD);
-            if (r < 0) { m_jbusy = false; continue; }
-            avcodec_flush_buffers(m_jctx);
-            m_jctx->skip_frame = AVDISCARD_DEFAULT;
-            cur = -1e18;
-        }
-
-        // 窗口 1 钉在目标上：身后那一秒（后退弹药）+ 身前 0.8 秒
-        {
-            std::lock_guard lk(m_mtx);
-            m_store.SetWindow(1, tgt, m_behindSec, 0.8);
-        }
-
-        bool landed = false;
-        const double aheadUntil = tgt + 0.8;
-        while (!m_jquit && gen == m_jgen.load()) {
-            int r = av_read_frame(m_jfmt, pkt);
-            if (r < 0) break;
-            if (pkt->stream_index != m_jIdx) { av_packet_unref(pkt); continue; }
-
-            const double pps = pkt->pts != AV_NOPTS_VALUE
-                                   ? PtsToSec(m_jfmt->streams[m_jIdx], pkt->pts) : -1.0;
-            m_jctx->skip_frame = (pps >= 0.0 && pps + 0.5 < tgt) ? AVDISCARD_NONREF : AVDISCARD_DEFAULT;
-
-            const int sr = avcodec_send_packet(m_jctx, pkt);
-            av_packet_unref(pkt);
-            if (sr < 0) continue;
-            for (;;) {
-                AVFrame* f = av_frame_alloc();
-                const int rr = avcodec_receive_frame(m_jctx, f);
-                if (rr < 0) { av_frame_free(&f); break; }
-                const double pts = PtsToSec(m_jfmt->streams[m_jIdx], f->pts);
-                cur = pts;
-                if (pts + 0.02 < tgt) { av_frame_free(&f); continue; }   // 还没到目标
-                PutScaledFrame(f, pts);
-                if (!landed) { landed = true; m_jlanded = pts; }
-            }
-            if (landed && cur >= aheadUntil) break;
-        }
-        m_jbusy = false;
-        const double soft = m_jsoft.exchange(-1.0);
-        if (soft >= 0.0 && !m_jquit) {
-            m_jtarget = soft;
-            m_jpending = true;
-        }
-    }
-    av_packet_free(&pkt);
 }

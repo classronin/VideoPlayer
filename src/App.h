@@ -32,13 +32,14 @@ private:
     void SavePlayPos();        // 把当前片的位置写进 VideoPlayer.db（换片前、关窗前各一次）
     void Advance();
     void ToggleMaximize();
-    // F11 = 边框/无边框：只换外框样式，尺寸/位置/最大化状态都不动，写 ini。
-    // 无边框但非全屏时，四边四角有 8px 命中区（WM_NCHITTEST），照样能拖边改大小。
-    void ToggleBorderless();
-    void SyncBorderlessPlacement();   // 无边框期间跟着实际外框更新"切换前的摆放"
     // 双击 = 真全屏：WS_POPUP + 铺满监视器 rcMonitor（连任务栏一起盖住）+ 置顶，写 ini。
     void ToggleFullscreen();
     void TogglePause();
+    void StepSpeed(int dir);        // ±0.1 一档（不越过 0.1）
+    void BeginSpeedHold(int dir);   // 按住 « » 连续调速：立即已走一档，400ms 后每 100ms 再走
+    void EndSpeedHold();
+    bool m_speedHold = false;
+    int  m_speedDir = 0;
     void SeekByPercent(double pct, int sign);   // ←/→ = 1%，↑/↓ = 10%（时长百分比，ini 可改）
     void ToggleHud();          // 中键 / Tab：只切 UI 渲染，不动播放与连播逻辑
     void RequestScreenshot();
@@ -59,6 +60,7 @@ private:
     void StepFile(int delta);
 
     HudLayout LayoutForHit();
+    HudRect SideArrowRect(int side) const;   // 侧边翻页箭头矩形（side = -1 左 / +1 右）
     double ViewSpan() const;
     // 帧率：真实值优先；刚开片还没到时就先用库里记过的（时间轴量化、一格一帧的缩放都吃它）
     double OpenFps() const;
@@ -67,23 +69,26 @@ private:
     void SetStretch(double s, float anchorX);   // 时间轴缩放：1 = 全片铺满，>1 = 只显示一段
     void StretchToSpan(double span, float anchorX);   // 直接给可视跨度（秒），按住滚轮连续缩放用
     void ResetTimeline();                             // 时间轴归 1（只归时间轴，不碰画面）
+    // 画面画布 = 客户区减掉实体底栏那一块（底栏高由 Hud::Compute 算；隐藏时 = 整个客户区）。
+    // 画面适配/缩放/平移、字幕坐标系、「实际尺寸」的 1/s 全部以它为基准，不再拿客户区当画布。
+    RECT CanvasRect() const;
     bool VideoPlacement(int vw, int vh, RECT& dst, RECT& src, RECT* full = nullptr);
     // 「适配窗口」时的缩放比（1 视频像素 → s 屏幕像素）；0 = 还算不出来。
     // 「实际尺寸」就是 k = 1/s：一个视频像素占一个屏幕像素，窗口不变、超出部分裁掉。
     double FitScale() const;
-    // 时间轴最深能缩到的跨度（一格一帧，约 10 帧可见）；0 = 片长还不知道
+    // 时间轴最深能缩到的跨度（一格一帧，可见帧数 = [seek] max_frames）；0 = 片长还不知道
     double MinSpanSeconds() const;
     void ClampPan();          // 位移边界：照 ImageBrowser::ComputeLayout 的 LimitOffsets
     void ResetView();
-    // 窗口尺寸（客户区，不是外框）与视频比例。两套模式互不相干：
-    //   **两种模式都不再跟随视频比例**（2026-12-15）：窗口尺寸只由用户拖边/拖角、
-    //   最大化、全屏决定。无边框普通窗口默认 1280x720，四边四角 8px 命中区照样能拖。
-    //   换片时窗口一动不动——这不只是口味：窗口尺寸一变，libplacebo 就按新尺寸重编一批
-    //   pass，shadercache 会为每个尺寸长出一套文件，换片画面还要跟着跳一下。
+    // 窗口尺寸（客户区，不是外框）与视频比例。
+    //   **窗口尺寸不跟随视频比例**（2026-12-15）：窗口尺寸只由用户拖边/拖角、
+    //   最大化、全屏决定。默认 1280x720，换片时窗口一动不动——这不只是口味：
+    //   窗口尺寸一变，libplacebo 就按新尺寸重编一批 pass，shadercache 会为每个尺寸
+    //   长出一套文件，换片画面还要跟着跳一下。
     // 最大化 / 真全屏一律不参与（画面适配窗口，窗口从不迁就视频）。
-    bool AspectLocked() const; // 仅无边框窗口态：未最大化 且 画面未缩放（m_k/m_ox/m_oy 都是默认值）
+    bool AspectLocked() const; // 窗口态：未最大化 且 画面未缩放（m_k/m_ox/m_oy 都是默认值）
     double EffectiveAspect() const;  // 源宽高比按当前旋转换算后的有效比例（0 = 未知）
-    void SetClientSizeKeepingCenter(int cw, int ch);   // 默认 1280x720 / 回有边框时归位
+    void SetClientSizeKeepingCenter(int cw, int ch);   // 默认 1280x720
     void SyncFrameFromClient();   // 把当前客户区记进 m_frameW/H（窗口尺寸的镜像）
 
     // 客户区尺寸的镜像（拖完边/换模式时同步）。现在没有任何"适配"消费它，
@@ -168,29 +173,29 @@ private:
     bool m_openFailReported = false;
     void ClearFreeze();
 
-    // 无边框最大化（双击）：进来时记住样式与摆放，退出时原样还回去
-    bool m_borderless = false;
-    bool m_fullscreen = false;      // 真全屏（双击）；退出时先还原样式与摆放
-    WINDOWPLACEMENT m_savedPl{ sizeof(WINDOWPLACEMENT) };
-    // 无边框态的"最大化"是自己算的：铺工作区、不盖任务栏（盖任务栏的那个是双击真全屏）。
-    // 无边框没有 WS_CAPTION，系统 SW_MAXIMIZE 会直接铺满监视器，语义和双击撞车，所以不用它。
-    bool m_blMax = false;
-    RECT m_blMaxRestore{};
-    LONG_PTR m_savedStyle = 0, m_savedExStyle = 0;
-    // 全屏单独一套"切换前状态"：无边框状态下也能进全屏再原样退回无边框，不会把边框抢回来
+    // 真全屏（双击）：进来时记住样式与摆放，退出时原样还回去
+    bool m_fullscreen = false;
     WINDOWPLACEMENT m_fsPl{ sizeof(WINDOWPLACEMENT) };
     LONG_PTR m_fsStyle = 0, m_fsExStyle = 0;
 
     bool m_dragPan = false;
     bool m_dragWin = false;
     bool m_dragSeek = false;
+    // 画面未缩放时左键三件事：拖 = 移窗；双击 = 全屏/最大化（[keys] dblclick）；单击（松手没拖）= 播放/暂停
+    bool m_lbDown = false;        // 左键按在画面上（还没松）
+    bool m_winDragMoved = false;  // 这次按下已经越过系统拖动阈值（算拖，不再算单击）
+    bool m_clickPending = false;  // 松手后等双击窗口期（WM_TIMER 到点没双击 → 执行单击）
+    uint64_t m_downTick = 0;      // 左键按在画面上的时刻：按住 ≥500ms 松手不算单击（作废）
+    uint64_t m_clickRevertTick = 0;  // dblclick_ms=0 时：刚立即切换过播放/暂停的时刻；双击来了就撤销这一次
+    std::atomic<int> m_sideHover{ 0 };
+    int m_sideShown = 0;                 // 渲染线程私有：上一帧画出来的侧边箭头状态  // 侧边悬停：-1 左（◀）、+1 右（▶）、0 无
     POINT m_dragOrigin{};
     float m_originOx = 0, m_originOy = 0;
     RECT m_winOrigin{};
     bool m_hoverBar = false;
     float m_hoverX = 0;
     double m_scrubSec = -1.0;   // 拖动预览的当前目标（帧量化后的秒，-1 = 没在拖）
-    bool m_hudHidden = false;   // 底栏隐藏：只影响绘制与命中；会写 ini（下次启动保持）
+    std::atomic<bool> m_hudHidden{ false };   // 底栏隐藏：实体底栏占一行，隐藏 = 画布长回整窗；写 ini（下次启动保持）
     int  m_subPx = 0;           // 字幕字号增量（屏幕像素）
     int  m_subShift = 0;        // 字幕垂直位移（屏幕像素，正 = 往上）
     uint64_t m_subSeekGen = 0;  // 上次已处理到的 seek 代数（变了就清 libass 事件）

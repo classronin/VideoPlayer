@@ -12,8 +12,9 @@ static const RColor seq_grid{ 0x30, 0x30, 0x30, 255 };          // theme.h:144
 static const RColor frame_grid{ 0x4a, 0x4a, 0x4a, 255 };
 static const RColor seq_text_hi{ 0xff, 0xff, 0xff, 255 };       // theme.h:143
 static const RColor scrub_back{ 0x1d, 0x1d, 0x1d, 110 };        // theme.h:159（原为不透明）
-static const RColor scrub_text{ 0x80, 0x80, 0x80, 255 };        // theme.h:159
-static const RColor playhead_col{ 0x47, 0x72, 0xb3, 255 };      // theme.h:165
+static const RColor scrub_text{ 0x99, 0x99, 0x99, 255 };        // 0x80 加亮一档
+// 用户要求播放头竖线与进度条同色：橙色（原 Blender 播放头蓝 0x47,0x72,0xb3）
+static const RColor playhead_col{ 0xff, 0x8f, 0x0d, 255 };
 
 // ================================================================ 时间字符串
 // 原样复制 VideoEditor draw.cpp:23-56（BLI_timecode_string_from_time 的 MINIMAL 分支）
@@ -112,9 +113,13 @@ static double x_time(const RulerGeom& g, float x) {
 // 主线最小间距 = max(MIN_MAJOR_LINE_DISTANCE, 最宽标签 + 6)。
 // MIN_MAJOR_LINE_DISTANCE = U.v2d_min_gridsize * UI_SCALE_FAC，默认 45
 // （DNA_userdef_types.h:1002）；标签宽度用 step=0 测量（get_label_width:465-482）。
-static float grid_min_distance(const Ruler& r, double fps, double frame_lo, double frame_hi) {
-    float w = std::max(r.text_width(ruler_label(std::fabs(frame_lo), fps, 0.0f), btheme::font_px),
-                       r.text_width(ruler_label(std::fabs(frame_hi), fps, 0.0f), btheme::font_px));
+static int font_of(const RulerGeom& g) {
+    return g.font_px > 0 ? g.font_px : btheme::font_px;
+}
+
+static float grid_min_distance(const Ruler& r, double fps, double frame_lo, double frame_hi, int fsize) {
+    float w = std::max(r.text_width(ruler_label(std::fabs(frame_lo), fps, 0.0f), fsize),
+                       r.text_width(ruler_label(std::fabs(frame_hi), fps, 0.0f), fsize));
     return std::max(45.0f * btheme::scale, w + 6.0f);
 }
 
@@ -123,7 +128,7 @@ static int grid_step_frames(const Ruler& r, const RulerGeom& g, double fps) {
     float view_w = g.lanes.w;
     float view_frames = float(view_w / g.pps * fps);
     float min_dist = grid_min_distance(r, fps, x_time(g, g.lanes.x) * fps,
-                                       x_time(g, g.lanes.x + g.lanes.w) * fps);
+                                       x_time(g, g.lanes.x + g.lanes.w) * fps, font_of(g));
     return calculate_grid_step(int(std::lround(fps)), view_w, view_frames, min_dist);
 }
 
@@ -131,10 +136,11 @@ static void draw_playhead(Ruler& r, const RulerGeom& g, double playhead, double 
 
 // ================================================================ 刻度带
 // draw.cpp:738-783（draw_timeline_grid + 尺子），trace 那几行已删
-static void draw_scrub(Ruler& r, const RulerGeom& g, double playhead, double fps) {
+static void draw_scrub(Ruler& r, const RulerGeom& g, double playhead, double fps, bool labels = true) {
     if (g.scrub.h <= 0) return;
     r.rect(g.scrub, scrub_back);
 
+    const int fsize = font_of(g);
     const int step = grid_step_frames(r, g, fps);
     const float view_frames = float(g.lanes.w / g.pps * fps);
     const double f_lo = x_time(g, g.lanes.x) * fps;
@@ -159,11 +165,11 @@ static void draw_scrub(Ruler& r, const RulerGeom& g, double playhead, double fps
                      line_bot - line_top }, seq_grid);
         }
     }
-    float ty = g.scrub.y + g.scrub.h * 0.5f + 4.0f * btheme::scale -
-               float(r.text_height(btheme::font_px));
-    // 带子被压到 16px 后，Blender 那个「带心 + 4 - 字高」的落点会把字顶推到带外，
-    // 于是被 region 裁剪削掉一截；这里只把落点钳回带内，公式本身不动。
-    ty = std::max(ty, g.scrub.y + 1.0f);
+    if (!labels) return;   // 第二行复用：只要背景 + 网格竖线
+
+    // 字号按数字墨迹满行高拟合后，行框（text_height）可能比行高；让纹理在行内居中并交给 region 裁剪，
+    // 不能钳到行顶——钳住会把数字下半截裁掉。
+    float ty = std::floor(g.scrub.y + (g.scrub.h - float(r.text_height(fsize))) * 0.5f);
 
     const float pad_x = 2.0f * btheme::scale;
     const float min_gap = 6.0f * btheme::scale;
@@ -176,11 +182,11 @@ static void draw_scrub(Ruler& r, const RulerGeom& g, double playhead, double fps
     if (g.scrub.w > 40.0f * btheme::scale) {
         std::wstring lo = ruler_label(std::floor(f_lo + 0.5), fps, float(step));
         std::wstring hi = ruler_label(std::floor(f_hi + 0.5), fps, float(step));
-        float lw0 = r.text_width(lo, btheme::font_px);
-        float lw1 = r.text_width(hi, btheme::font_px);
+        float lw0 = r.text_width(lo, fsize);
+        float lw1 = r.text_width(hi, fsize);
         if (lw0 + lw1 + min_gap * 2.0f < g.scrub.w) {
-            r.text(std::truncf(left_edge), ty, lo, btheme::font_px, scrub_text);
-            r.text(std::truncf(right_edge - lw1), ty, hi, btheme::font_px, scrub_text);
+            r.text(std::truncf(left_edge), ty, lo, fsize, scrub_text);
+            r.text(std::truncf(right_edge - lw1), ty, hi, fsize, scrub_text);
             left_edge += lw0 + min_gap;
             right_edge -= lw1 + min_gap;
         }
@@ -193,7 +199,7 @@ static void draw_scrub(Ruler& r, const RulerGeom& g, double playhead, double fps
         r.rect({ x - 0.5f * btheme::pixelsize, line_top, btheme::pixelsize, line_bot - line_top },
                seq_grid);
         std::wstring label = ruler_label(frame, fps, float(step));
-        float lw = r.text_width(label, btheme::font_px);
+        float lw = r.text_width(label, fsize);
         // 横向同理：t=0 的标签居中后左半边会跑到轨道外被削掉（只剩"00"）。钳进带内，整字可见。
         float tx = std::truncf(x - lw * 0.5f);
         if (g.scrub.w > lw + pad_x * 2.0f)
@@ -206,7 +212,7 @@ static void draw_scrub(Ruler& r, const RulerGeom& g, double playhead, double fps
         // 刻度线照画、标签变稀——这正是时间轴该有的疏密关系，长片下几乎不触发。
         if (tx < last_label_right + min_gap) continue;
         last_label_right = tx + lw;
-        r.text(tx, ty, label, btheme::font_px, scrub_text);
+        r.text(tx, ty, label, fsize, scrub_text);
     }
 }
 
@@ -218,7 +224,8 @@ static void draw_scrub(Ruler& r, const RulerGeom& g, double playhead, double fps
 static void draw_playhead(Ruler& r, const RulerGeom& g, double playhead, double fps, bool time_box) {
     if (g.scrub.h <= 0) return;
     const std::wstring str = time_str(playhead, fps);
-    const float text_w = r.text_width(str, btheme::font_px);
+    const int fsize = font_of(g);
+    const float text_w = r.text_width(str, fsize);
     const float outline = std::max(1.0f, std::round(btheme::scale));
     const float text_pad = 4.0f * btheme::scale;
     const float box_min_w = 24.0f * btheme::scale;
@@ -267,11 +274,11 @@ static void draw_playhead(Ruler& r, const RulerGeom& g, double playhead, double 
         r.rect(box, bg);
         // 尖角：不用 roundbox，框内直接一块实心矩形（只留 outline 宽的外框）
         r.rect(box.inset(outline, outline, outline, outline), fg);
-        const int th = r.text_height(btheme::font_px);
-        const float ty_ideal = g.scrub.y + g.scrub.h * 0.5f + int(btheme::font_px * 0.38f) - float(th);
+        const int th = r.text_height(fsize);
+        const float ty_ideal = g.scrub.y + g.scrub.h * 0.5f + int(fsize * 0.38f) - float(th);
         const float ty_lo = box_top + 1.0f;
         const float ty_hi = std::max(ty_lo, box_bot - float(th) - 1.0f);
-        r.text(region_x - text_w * 0.5f, std::clamp(ty_ideal, ty_lo, ty_hi), str, btheme::font_px,
+        r.text(region_x - text_w * 0.5f, std::clamp(ty_ideal, ty_lo, ty_hi), str, fsize,
                seq_text_hi);
 
         // tip：从框底往下收口到竖线宽度（draw_playhead_tip 的四点三角带）。
@@ -302,6 +309,14 @@ void Ruler::DrawScrub(const RulerGeom& g, double playhead, double fps) {
     const float clip_bot = std::max(g.scrub.y + g.scrub.h, g.lanes.y + g.lanes.h);
     r2d_->push_clip(Rect{ g.lanes.x, clip_top, g.lanes.w, clip_bot - clip_top });
     draw_scrub(*this, g, playhead, fps);
+    r2d_->pop_clip();
+}
+
+void Ruler::DrawTrack(const RulerGeom& g, double fps) {
+    if (!r2d_) return;
+    if (fps <= 0.0) fps = 25.0;
+    r2d_->push_clip(Rect{ g.lanes.x, g.lanes.y, g.lanes.w, g.lanes.h });
+    draw_scrub(*this, g, 0.0, fps, false);
     r2d_->pop_clip();
 }
 

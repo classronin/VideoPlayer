@@ -200,16 +200,20 @@ const wchar_t* kTemplate = LR"(; VideoPlayer 配置 —— 这个文件可以手
 ; 分号开头的行是注解：程序不读，也不会删，随手写中文没关系。
 ;
 ; [window] 窗口位置与状态
-;   left/top/right/bottom  窗口外框（屏幕像素），不用手填，拖动后自动记
+;   left/top/right/bottom  窗口客户区（画面区，屏幕像素），不用手填，拖动后自动记
 ;   maximized              1 = 启动时最大化
-;   borderless             1 = 无边框（F11 切换时自动记）
-;                          无论有没有边框，窗口尺寸都不跟随视频：默认 1280x720，
-;                          只由你拖边/拖角、最大化、全屏决定。换片窗口一动不动。
 ;   fullscreen             1 = 真全屏（双击切换时自动记）
+;   restore_size           打开普通窗口时的尺寸：1 = 用本文件记下的尺寸（left/top/right/bottom 的宽高）；
+;                          0（默认）= 普通窗口固定 1280x720，只沿用记下的位置（左上角）。
+;                          最大化/全屏不受它影响，各看 maximized / fullscreen
+;   restore_pos            打开普通窗口时的位置：1（默认）= 用本文件记下的位置，超出显示器就贴到显示器边上；
+;                          0 = 居中（主显示器工作区中央）
+;   窗口尺寸不跟随视频：默认 1280x720，只由你拖边/拖角、最大化、全屏决定。
+;   换片窗口一动不动。
 ;
 ; 鼠标速查（这些不是配置项，只是说明，改不了）
-;   画面右键     适配窗口 ←→ 实际尺寸（1 视频像素 = 1 屏幕像素，窗口不动、超出的裁掉）
-;   底栏右键     全片铺满 ←→ 放大到上限（一格一帧，画面上约 10 帧）
+;   画面右键     未缩放 → 实际尺寸（1 视频像素 = 1 屏幕像素）；已缩放（含实际尺寸）→ 适配窗口
+;   底栏右键     全片铺满 ←→ 放大到上限（一格一帧，画面上约 max_frames 帧，见 [seek]）
 ;   拖边/拖角    自由改比例；按住 Shift 才把窗口锁在视频比例上
 ;   画面左键拖   没缩放时移窗；缩放后平移画面
 ;   滚轮         画面上 = 缩放画面；底栏轨道上 = 缩放时间轴
@@ -242,6 +246,17 @@ const wchar_t* kTemplate = LR"(; VideoPlayer 配置 —— 这个文件可以手
 ;   up_pct                 ↑ / ↓ 一次跳多少 %（默认 10）
 ;   例：2 小时的片，left_pct=0.05 一跳约 3.6 秒；up_pct=10 就是 12 分钟。
 ;   可以写小数，例如 0.05 / 2.5。
+;   max_frames            时间轴放大到上限时，画面上能看到的帧数（默认 60，一格 = 一帧）。
+;                         越小放得越大（每格越宽），越大一次看到的帧越多。范围 2 ~ 500。
+;                         底栏右键「放大到上限」和滚轮缩放的最深都认这个数。
+;
+; [keys] 三个键的开关
+;   esc                   1 = Esc 可用（F1 开着先关 F1，否则退出程序）；0 = Esc 什么都不做
+;   dblclick              双击画面/标题栏切什么：fullscreen（真全屏）或 maximize（最大化/还原）
+;   enter                 回车切什么：fullscreen（真全屏）或 maximize（最大化/还原）
+;   dblclick_ms           单击画面播放/暂停前，等多久（毫秒）确认不是双击（默认 200，范围 0~2000）。
+;                         0 = 立即响应（双击会先触发一次暂停）；数值越小越跟手
+;   写错或留空就按默认：esc=1、dblclick=fullscreen、enter=fullscreen、dblclick_ms=200。
 ;
 ; [cache] 帧仓（已解码的画面留多少在显存里）
 ;   px                     入仓帧宽度，默认 0 = 跟随窗口（仓里的帧和屏幕 1:1，不糊也不浪费）。
@@ -253,8 +268,9 @@ const wchar_t* kTemplate = LR"(; VideoPlayer 配置 —— 这个文件可以手
 
 [window]
 maximized=0
-borderless=0
 fullscreen=0
+restore_size=0
+restore_pos=1
 
 [playback]
 loop=1
@@ -269,6 +285,13 @@ shift=0
 [seek]
 left_pct=0.05
 up_pct=10
+max_frames=60
+
+[keys]
+esc=1
+dblclick=fullscreen
+enter=fullscreen
+dblclick_ms=200
 
 [cache]
 px=0
@@ -299,7 +322,6 @@ void Settings::Load() {
         hasRect = true;
     }
     maximized = ToInt(ls, L"window", L"maximized", 0) != 0;
-    borderless = ToInt(ls, L"window", L"borderless", 0) != 0;
     fullscreen = ToInt(ls, L"window", L"fullscreen", 0) != 0;
     loop = ToInt(ls, L"playback", L"loop", 1) != 0;
     muted = ToInt(ls, L"playback", L"muted", 1) != 0;
@@ -316,6 +338,28 @@ void Settings::Load() {
     subShift = ToInt(ls, L"subtitle", L"shift", 0);
     seekPctLeft = ToPct(ls, L"seek", L"left_pct", 0.05);
     seekPctUp = ToPct(ls, L"seek", L"up_pct", 10.0);
+    seekMaxFrames = ToInt(ls, L"seek", L"max_frames", 60);
+    restoreSize = ToInt(ls, L"window", L"restore_size", 0) != 0;
+    restorePos = ToInt(ls, L"window", L"restore_pos", 1) != 0;
+    escKey = ToInt(ls, L"keys", L"esc", 1) != 0;
+    dblclickMs = ToInt(ls, L"keys", L"dblclick_ms", 200);
+    if (dblclickMs < 0) dblclickMs = 0;
+    if (dblclickMs > 2000) dblclickMs = 2000;
+    {
+        std::wstring v;
+        if (FindValue(ls, L"keys", L"dblclick", v)) {
+            v = Trim(v);
+            if (_wcsicmp(v.c_str(), L"maximize") == 0) dblclickFullscreen = false;
+            else if (_wcsicmp(v.c_str(), L"fullscreen") == 0) dblclickFullscreen = true;
+        }
+        if (FindValue(ls, L"keys", L"enter", v)) {
+            v = Trim(v);
+            if (_wcsicmp(v.c_str(), L"maximize") == 0) enterFullscreen = false;
+            else if (_wcsicmp(v.c_str(), L"fullscreen") == 0) enterFullscreen = true;
+        }
+    }
+    if (seekMaxFrames < 2) seekMaxFrames = 2;
+    if (seekMaxFrames > 500) seekMaxFrames = 500;
     cacheMB = ToInt(ls, L"cache", L"mb", 256);
     if (cacheMB < 32) cacheMB = 32;
     if (cacheMB > 2048) cacheMB = 2048;
@@ -352,7 +396,6 @@ void Settings::Save() const {
         puti(L"window", L"bottom", rect.bottom);
     }
     puti(L"window", L"maximized", maximized ? 1 : 0);
-    puti(L"window", L"borderless", borderless ? 1 : 0);
     puti(L"window", L"fullscreen", fullscreen ? 1 : 0);
     puti(L"playback", L"loop", loop ? 1 : 0);
     puti(L"playback", L"muted", muted ? 1 : 0);
@@ -376,6 +419,13 @@ void Settings::Save() const {
     puti(L"subtitle", L"shift", subShift);
     putp(L"seek", L"left_pct", seekPctLeft);
     putp(L"seek", L"up_pct", seekPctUp);
+    putOnce(L"seek", L"max_frames", std::to_wstring(seekMaxFrames));
+    putOnce(L"window", L"restore_size", restoreSize ? L"1" : L"0");
+    putOnce(L"window", L"restore_pos", restorePos ? L"1" : L"0");
+    putOnce(L"keys", L"esc", escKey ? L"1" : L"0");
+    putOnce(L"keys", L"dblclick", dblclickFullscreen ? L"fullscreen" : L"maximize");
+    putOnce(L"keys", L"enter", enterFullscreen ? L"fullscreen" : L"maximize");
+    putOnce(L"keys", L"dblclick_ms", std::to_wstring(dblclickMs));
     wchar_t mb[16];
     swprintf_s(mb, L"%d", cacheMB);
     putOnce(L"cache", L"mb", mb);

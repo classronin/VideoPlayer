@@ -36,6 +36,7 @@ struct RulerGeom {
     RRect lanes;             // 网格区：刻度线从 scrub 顶一直落到这里的底边
     float pps = 60.0f;       // 像素/秒（VideoEditor 的 tl.pps）
     double scroll_t = 0.0;   // 视窗左端时刻（秒）
+    int font_px = 0;         // >0 时覆盖 btheme::font_px（HUD 按第三行行高拟合）
 };
 
 class Ruler {
@@ -46,6 +47,8 @@ public:
     // draw_scrub / draw_playhead 的两个调用点。VideoEditor 里后者是前者的最后一行，
     // 本项目进度填充要压在格子之上、播放头之下，所以拆成两次调用。
     void DrawScrub(const RulerGeom& g, double playhead, double fps);
+    // 只画「背景 + 竖网格线」不画刻度文字：给第二行进度条复用第三行同款背景。
+    void DrawTrack(const RulerGeom& g, double fps);
     // timeBox = false：只画竖线（播放头贯穿刻度带与网格区），不画顶部时间框与尖角。
     void DrawPlayhead(const RulerGeom& g, double playhead, double fps, bool timeBox = true);
 

@@ -67,7 +67,6 @@ add_executable(VideoPlayer
   src/Gfx.cpp
   src/Audio.cpp
   src/Player.cpp
-  src/Store.cpp
   src/Hud.cpp
   src/Ruler.cpp
   src/Render2D.cpp

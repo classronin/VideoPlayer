@@ -6,13 +6,11 @@
 // 落盘位置 = exe 同级目录的 VideoPlayer.ini（绿色程序，不碰注册表、不碰 %APPDATA%）。
 struct Settings {
     // ini 里的 left/top/right/bottom 存的是**客户区**（画面区，屏幕坐标），不是外框。
-    // 存外框会让无边框（外框=客户区）与有边框（外框=客户区+边框）两套口径互相打架，
-    // 重启一次窗口就小一圈边框。
+    // 窗口是标准有边框窗口，外框 = 客户区 + 边框厚度；存外框会让重启一次就小一圈边框。
     RECT  rect{ 0, 0, 0, 0 };
     bool  hasRect = false;      // 第一次运行没有历史位置，交给系统 CW_USEDEFAULT
     bool  maximized = false;
-    bool  borderless = false;   // 无边框窗口（F11 切换，尺寸/位置不变，仍可拖边改大小）
-    bool  fullscreen = false;   // 真全屏（双击切换：无边框 + 铺满整个显示器，盖住任务栏）
+    bool  fullscreen = false;   // 真全屏（双击切换：铺满整个显示器，盖住任务栏）
     bool  loop = true;
     bool  muted = true;
     bool  hudHidden = false;    // 底栏隐藏状态也记着（极客风俗：关掉就关掉，别偷偷回来）
@@ -36,6 +34,16 @@ struct Settings {
     // ←/→ = 0.05%，↑/↓ = 10%。片长不同步长自然不同，ini 里改这两个数即可，不做上下限兜底。
     double seekPctLeft = 0.05;  // [seek] left_pct
     double seekPctUp = 10.0;    // [seek] up_pct
+    // 时间轴最深能缩到「画面上可见多少帧」（一格 = 一帧）：底栏右键「放大到上限」、滚轮下限都认它。
+    // 数字越小放得越大（每格越宽），越大一次看到的帧越多。
+    int   seekMaxFrames = 60;   // [seek] max_frames
+    // 三个键的开关（[keys]）：
+    bool  escKey = true;             // esc=1 可用（F1 开着先关 F1，否则退出）；0 = 无效
+    bool  dblclickFullscreen = true; // dblclick=fullscreen / maximize（双击画面与标题栏）
+    bool  enterFullscreen = true;    // enter=fullscreen / maximize（回车）
+    bool  restoreSize = false;       // [window] restore_size：1 = 启动恢复 ini 记的窗口尺寸；0 = 固定 1280x720
+    bool  restorePos = true;         // [window] restore_pos：1 = 沿用 ini 位置（超出显示器就贴边）；0 = 居中
+    int   dblclickMs = 200;          // [keys] dblclick_ms：单击等多久（毫秒）确认不是双击；0 = 不等
     // 帧仓预算（MB）。播放头身后 1 秒 + 身前 8 帧都靠它装；装不下的那部分只能现解。
     // 1080p 一帧 3.1MB、4K 一帧 12.7MB：256MB 在 1080p 约 80 帧、4K 约 20 帧。
     int   cacheMB = 256;        // [cache] mb

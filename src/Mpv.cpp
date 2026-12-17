@@ -24,9 +24,12 @@ static std::string U8(const std::wstring& w) {
 Mpv::~Mpv() { Shutdown(); }
 
 bool Mpv::Cmd(std::initializer_list<const char*> args) {
+    if (!m_mpv) return false;
     std::vector<const char*> v(args);
     v.push_back(nullptr);
-    int r = mpv_command(m_mpv, v.data());
+    // 异步排队：同步 mpv_command 在 core 正忙（开新片/seek）时会等 core 回话，
+    // UI/渲染线程一旦在 media 锁里等它，整个窗口就被拖死（"未响应"）。
+    int r = mpv_command_async(m_mpv, 0, v.data());
     if (r < 0) { Err(mpv_error_string(r)); return false; }
     return true;
 }
@@ -157,6 +160,7 @@ void Mpv::EventProc() {
             if (mpv_get_property(m_mpv, "height", MPV_FORMAT_INT64, &h) >= 0) m_vh = (int)h;
             m_eof = false;
             m_tp = 0.0;
+            m_tpSeq.fetch_add(1);
             m_loaded = true;
             break;
         }
@@ -168,7 +172,10 @@ void Mpv::EventProc() {
                 // 以前这里 else 就 m_tp = 0.0：**一次不可用就永久归零**，下一次有效通知
                 // 如果因为"值没变化"没发，播放头就永远停在 0（画面在走、进度条不走）。
                 // 位置这种东西，"不知道"必须保留上一次的已知值，而不是当成 0 秒。
-                if (pc->format == MPV_FORMAT_DOUBLE && pc->data) m_tp = *(double*)pc->data;
+                if (pc->format == MPV_FORMAT_DOUBLE && pc->data) {
+                    m_tp = *(double*)pc->data;
+                    m_tpSeq.fetch_add(1);
+                }
             } else if (strcmp(pc->name, "pause") == 0) {
                 if (pc->format == MPV_FORMAT_FLAG && pc->data) m_pause = (*(int*)pc->data) != 0;
             } else if (strcmp(pc->name, "eof-reached") == 0) {
@@ -326,6 +333,7 @@ void Mpv::Close() {
     m_loaded = false;
     m_eof = false;
     m_tp = 0.0;
+    m_tpSeq.fetch_add(1);
     m_dur = 0.0;
     m_pendingSeek = 0;
     m_seeking = false;
@@ -334,20 +342,14 @@ void Mpv::Close() {
 
 double Mpv::Duration() const { return m_dur.load(); }
 
-// 同步问一次 time-pos，观察缓存只做后备。
-//
-// 【为什么不能只靠观察】观察值是"变化才推"的缓存，而且 mpv 在"这一刻没有位置"时
-// 会推一个 NULL——缓存可能停在 0 或者停在很久以前的值。播放头的帧时间是**每一帧
-// 都要的硬事实**，不能建在这种"可能没推"的信号上。同步读一次是微秒级，
-// 而且这是 mpv 官方推荐的读当前播放位置的方式（client.h: mpv_get_property）。
-double Mpv::TimePos() const {
-    if (m_mpv) {
-        double v = -1.0;
-        if (mpv_get_property(m_mpv, "time-pos", MPV_FORMAT_DOUBLE, &v) >= 0 && v >= 0.0)
-            m_tp = v;   // 顺手刷新缓存（观察线程与渲染线程都只存一个 double）
-    }
-    return m_tp.load();
-}
+// 只读事件线程推上来的观察值（time-pos 属性观察）。
+// 【绝不再同步 mpv_get_property】render.h 的 Threading：渲染线程调非 render-safe 的
+// mpv API（mpv_get_property 会去抢 core 的 dispatch 锁）配 ADVANCED_CONTROL 时，
+// 官方原话是 "a real deadlock will freeze the mpv core thread forever"。表现就是：
+// 暂停后渲染线程画完一帧来问时间 → core 冻死 → 渲染线程持着 media 锁出不来 →
+// UI 线程点画面 ▶ 要拿 media 锁做换片 → 直接"未响应"。
+// 观察值由 mpv 在每个视频帧入队时发 TICK 推上来（video.c: mp_notify(MPV_EVENT_TICK)），
+// 频率与帧同步；EventProc 写 m_tp + m_tpSeq，渲染线程读原子。
 
 bool Mpv::Paused() const { return m_pause.load(); }
 
@@ -357,7 +359,9 @@ bool Mpv::Paused() const { return m_pause.load(); }
 void Mpv::SetPaused(bool v) {
     m_pause = v;                 // 缓存先落地：暂停态只有我们自己改，不必回头问 core
     if (!m_mpv) return;
-    mpv_set_property_string(m_mpv, "pause", v ? "yes" : "no");
+    // 异步：绝不为了设一个属性把 UI 线程押在 core 上（换片时 core 正开着新文件）
+    const char* val = v ? "yes" : "no";
+    mpv_set_property_async(m_mpv, 0, "pause", MPV_FORMAT_STRING, &val);
 }
 void Mpv::TogglePause() { SetPaused(!Paused()); }
 
@@ -416,26 +420,29 @@ void Mpv::StepFrames(int n) {
 
 void Mpv::SetSpeed(double s) {
     if (!m_mpv) return;
-    mpv_set_property(m_mpv, "speed", MPV_FORMAT_DOUBLE, &s);
+    mpv_set_property_async(m_mpv, 0, "speed", MPV_FORMAT_DOUBLE, &s);
 }
 
 void Mpv::SetLoop(bool v) {
     if (!m_mpv) return;
-    mpv_set_property_string(m_mpv, "loop-file", v ? "inf" : "no");
+    const char* val = v ? "inf" : "no";
+    mpv_set_property_async(m_mpv, 0, "loop-file", MPV_FORMAT_STRING, &val);
 }
 
 void Mpv::SetMuted(bool v) {
     if (!m_mpv) return;
-    mpv_set_property_string(m_mpv, "mute", v ? "yes" : "no");
+    const char* val = v ? "yes" : "no";
+    mpv_set_property_async(m_mpv, 0, "mute", MPV_FORMAT_STRING, &val);
 }
 
 void Mpv::SetAudio(bool on) {
     if (!m_mpv) return;
-    mpv_set_property_string(m_mpv, "aid", on ? "auto" : "no");
+    const char* val = on ? "auto" : "no";
+    mpv_set_property_async(m_mpv, 0, "aid", MPV_FORMAT_STRING, &val);
 }
 
 void Mpv::SetOptionAtRuntime(const char* name, const char* val) {
-    if (m_mpv && name && val) mpv_set_property_string(m_mpv, name, val);
+    if (m_mpv && name && val) mpv_set_property_async(m_mpv, 0, name, MPV_FORMAT_STRING, &val);
 }
 
 void Mpv::Shutdown() {

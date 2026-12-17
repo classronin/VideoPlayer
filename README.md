@@ -7,9 +7,9 @@ Windows 上的单文件视频播放器：C++20 / 纯 Win32 / 单 EXE。
 
 下载 [ VideoPlayer.zip ](VideoPlayer.zip)
 
-![ 截图 ](ScreenShot.png)
+https://github.com/user-attachments/assets/450b7928-0f3c-47cd-a9a5-dbeb2b7464a7
 
-<video src="https://github.com/classronin/VideoPlayer/blob/main/ScreenShot-Video.mp4" controls></video>
+![ 截图 ](ScreenShot.png)
 
 ## 键位
 
