@@ -22,3 +22,7 @@ const std::vector<std::wstring>& VideoExtList();
 std::wstring UniquePath(const std::wstring& path);
 
 double NowSeconds();
+
+// HSV(0..360, 0..1, 0..1) ↔ 0xRRGGBB。拾色器唯一一份颜色换算（Hud 画色块图 / App 交互共用）。
+uint32_t HsvToRgb(float h, float s, float v);
+void RgbToHsv(uint32_t rgb, float& h, float& s, float& v);

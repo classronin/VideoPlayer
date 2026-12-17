@@ -1,5 +1,4 @@
 #include "Player.h"
-#include "Audio.h"
 #include "Util.h"
 
 Player::~Player() {
@@ -21,6 +20,7 @@ double Player::PtsToSec(AVStream* st, int64_t pts) const {
 // ── 内嵌字幕轨 ───────────────────────────────────────────────────────────
 void Player::EnumSubStreams() {
     m_subStreams.clear();
+    m_subCount = 0;
     if (!m_sfmt) return;
     for (unsigned i = 0; i < m_sfmt->nb_streams; ++i) {
         AVStream* st = m_sfmt->streams[i];
@@ -37,6 +37,7 @@ void Player::EnumSubStreams() {
                           st->codecpar->codec_id == AV_CODEC_ID_SSA);
         m_subStreams.push_back(info);
     }
+    m_subCount = (int)m_subStreams.size();
 }
 
 // m_subStreams 的对外出口：返回拷贝。探测线程在写它（EnumSubStreams），
@@ -67,6 +68,7 @@ void Player::StartSubProbe(const std::wstring& path) {
         CloseSubCodecLocked();
         if (m_sfmt) avformat_close_input(&m_sfmt);
         m_subStreams.clear();
+        m_subCount = 0;
     }
     m_subSel = -1;
     m_subReady = false;
@@ -160,7 +162,16 @@ bool Player::OpenSubCodecLocked(int i) {
     if (!cc) return false;
     if (avcodec_parameters_to_context(cc, st->codecpar) < 0) { avcodec_free_context(&cc); return false; }
     cc->pkt_timebase = st->time_base;
-    if (avcodec_open2(cc, c, nullptr) < 0) { avcodec_free_context(&cc); return false; }
+    // 照抄 mpv sub/lavc_conv.c:93 的 flags2=+ass_ro_flush_noop：
+    // avcodec_flush_buffers()（SubReseek 每次重定位都调）不许把文本字幕解码器的
+    // readorder 归零（libavcodec/ass.c:166-171 ff_ass_decoder_flush 默认会归零）。
+    // 重定位时 libass 侧由 FlushEvents 清干净，但同一轮重读里 readorder 仍须单调，
+    // 否则同一个解码器读出的不同 cue 会拿同一个 ReadOrder 互相撞死（libass ass.c:1344）。
+    AVDictionary* opts = nullptr;
+    av_dict_set(&opts, "flags2", "+ass_ro_flush_noop", 0);
+    const int opened = avcodec_open2(cc, c, &opts);
+    av_dict_free(&opts);
+    if (opened < 0) { avcodec_free_context(&cc); return false; }
     {
         std::lock_guard<std::mutex> lk(m_subMtx);
         if (m_sctx) avcodec_free_context(&m_sctx);
@@ -173,6 +184,7 @@ bool Player::OpenSubCodecLocked(int i) {
         m_sctx = cc;
     }
     m_subCursor = -1e18;
+    m_subPos = -1e18;
     m_subIdx = idx;
     return true;
 }
@@ -201,6 +213,7 @@ void Player::SetSubStream(int i) {
     std::lock_guard<std::mutex> rl(m_subReadMtx);
     CloseSubCodecLocked();
     m_subCursor = -1e18;
+    m_subPos = -1e18;
     if (!m_sfmt || i < 0 || i >= (int)m_subStreams.size()) { m_subSel = -1; return; }
     if (!OpenSubCodecLocked(i)) { m_subSel = -1; return; }
     m_subSel = i;
@@ -221,51 +234,56 @@ bool Player::PollSubtitle(SubChunk& out) {
     return true;
 }
 
-// 把字幕容器的读取位置摆到 sec-3s。
+// 把字幕容器摆到 sec-3s，并作废上一段读取留下的一切：
+//   - 清解码队列、flush 解码器；
+//   - m_seekGen++：渲染线程在喂新 chunk 之前必做 `Sub::FlushEvents()`（清 libass 事件
+//     + ReadOrder 判重位图）。重定位是唯一的"旧事件作废"时刻，清完再从 sec-3 顺序重读，
+//     同一条 cue 只可能进 libass 一次，不需要再自己维护第三套判重表。
 //
-// 为什么是 3 秒而不是 12 秒：字幕是「事件」，往前留一点是为了让跨过目标时刻的那一句
-// 从头读到；但 mkv 的包是视频/音频/字幕混在一个 cluster 里，往回 12 秒＝要把 12 秒的
-// 视频包全读一遍，几十毫秒起步。3 秒够盖住一句台词的头，也不会让读取预算爆掉。
+// 为什么是 3 秒：字幕是「事件」，往前留一点是为了让跨过目标时刻的那一句从头读到；
+// mkv 的包是视频/音频/字幕混在一个 cluster 里，往回太多＝要把整段视频包重读一遍。
 //
 // 关键：seek 用**字幕流索引**。用 -1（默认流）会落到视频流的关键帧上，mkv 的字幕包
-// 未必在同一个 cluster 起点，读出来的起点会漂。字幕流索引的 seek 让 demuxer 直接
-// 定位到含该时刻的 cluster，之后顺序读几百个包就到目标了。
+// 未必在同一个 cluster 起点。字幕流索引的 seek 让 demuxer 直接定位到含该时刻的 cluster。
 void Player::SubReseek(double sec) {
-    if (!m_sfmt || !m_sctx) return;
     double from = sec - 3.0;
     if (from < 0.0) from = 0.0;
     int si = m_subIdx;
     int r = -1;
-    if (si >= 0 && si < (int)m_sfmt->nb_streams) {
-        AVStream* st = m_sfmt->streams[si];
-        const int64_t ts = av_rescale_q((int64_t)llround(from * AV_TIME_BASE),
-                                        AV_TIME_BASE_Q, st->time_base);
-        r = avformat_seek_file(m_sfmt, si, INT64_MIN, ts, INT64_MAX, AVSEEK_FLAG_BACKWARD);
-    }
-    if (r < 0) {
-        const int64_t ts = (int64_t)llround(from * AV_TIME_BASE);
-        r = avformat_seek_file(m_sfmt, -1, INT64_MIN, ts, INT64_MAX, AVSEEK_FLAG_BACKWARD);
-    }
-    if (r < 0) {
-        m_subCursor = -1e18;
-        return;
+    if (m_sfmt && m_sctx) {
+        if (si >= 0 && si < (int)m_sfmt->nb_streams) {
+            AVStream* st = m_sfmt->streams[si];
+            const int64_t ts = av_rescale_q((int64_t)llround(from * AV_TIME_BASE),
+                                            AV_TIME_BASE_Q, st->time_base);
+            r = avformat_seek_file(m_sfmt, si, INT64_MIN, ts, INT64_MAX, AVSEEK_FLAG_BACKWARD);
+        }
+        if (r < 0) {
+            const int64_t ts = (int64_t)llround(from * AV_TIME_BASE);
+            r = avformat_seek_file(m_sfmt, -1, INT64_MIN, ts, INT64_MAX, AVSEEK_FLAG_BACKWARD);
+        }
     }
     {
+        // 清队列、flush 解码器、推进代号在同一把锁里完成：渲染线程读 m_seekGen 也持这把锁，
+        // 不会出现"看到新代号但队列里还是旧位置的 chunk"或反过来。
         std::lock_guard<std::mutex> lk(m_subMtx);
-        avcodec_flush_buffers(m_sctx);
+        if (m_sctx) avcodec_flush_buffers(m_sctx);
         m_subQ.clear();
         m_subQn = 0;
+        m_seekGen.fetch_add(1);
     }
-    m_subCursor = from - 0.001;
+    m_subCursor = (r >= 0) ? from - 0.001 : -1e18;
 }
 
-// 顺序往前读，只解选中的那条字幕轨，读到 sec+2.5s 收手。
+// 顺序往前读，只解选中的那条字幕轨，读到 sec+ahead 收手。
 //
-// 【别再写成"每帧 reseek"】以前的写法是：cursor 落后 1 秒就 reseek 回 sec-12，
-// 而单帧预算只有 64 个包（mkv 里 64 个包 ≈ 2.5 秒的视频）。于是每帧都把 cursor
-// 拽回 sec-12 再读 2.5 秒，永远走不到 sec 附近 —— 字幕一条都喂不进来。
-// 现在：落后 4 秒才 reseek（一次补 3 秒的窗口），单次读取按**时间**截断而不是包数，
-// 一帧之内一定推到 sec+2.5，下一帧只做"补一点"，不会再来回跳。
+// 两个位置各管一事，不要混：
+//   - m_subPos    上次 PumpSubs 看到的播放头位置：只用来判断"播放头真的跳了吗"
+//                 （seek / 循环回绕）。跳了就 SubReseek(sec)，否则绝不重定位。
+//   - m_subCursor 解封装已经读到哪一句（最后读到的字幕包 PTS）。空档里它会自然跑得
+//                 比播放头远很多（哪怕几分钟），那是字幕流自己的时间分布，不是漂移：
+//                 cursor > sec+ahead 就停手等播放头追上来，禁止因为"读远了"往回 reseek。
+//                 （旧写法用 cursor > sec+farAhead 触发重定位：空档里每帧都会把 demuxer
+//                  拽回 sec-3 重读同一段，既烧 I/O 又把队列/解码器反复清空。）
 void Player::PumpSubs(double sec, bool force) {
     const int sel = m_subSel.load();
     if (!m_open.load() || sel < 0 || sel >= (int)m_subStreams.size()) return;
@@ -274,14 +292,24 @@ void Player::PumpSubs(double sec, bool force) {
     const int idx = m_subStreams[(size_t)sel].streamIndex;
     if (idx < 0 || idx >= (int)m_sfmt->nb_streams) return;
 
-    if (force || m_subCursor < sec - 4.0 || m_subCursor > sec + 6.0) SubReseek(sec);
-    if (m_subCursor > sec + 2.5) return;                  // 已经读到前面去了
+    // 字幕时间全部是媒体时间，不随倍速缩放；速度只决定播放头走多快。
+    // 倍速越高，一帧跨过的媒体时间越长，预读窗口 / 跳变判定窗口同步放大（封顶 8 秒）。
+    const double sp = m_speed.load() > 0.1 ? m_speed.load() : 1.0;
+    const double ahead = std::min(8.0, std::max(2.5, 0.25 * sp));
+    const double span = std::min(8.0, std::max(4.0, 0.25 * sp));
+
+    const bool jumped = (m_subPos > -1e17) &&
+                        (sec < m_subPos - 0.5 || sec > m_subPos + span);
+    if (force || jumped) SubReseek(sec);
+    m_subPos = sec;
+
+    if (m_subCursor > sec + ahead) return;                // 已经读到前头（可能是空档后的下一句），等播放头追上来
 
     const double t0 = NowSeconds();
     AVPacket* pkt = av_packet_alloc();
     if (!pkt) return;
     for (;;) {
-        // 两个刹车：读满 5.5 秒的字幕窗口就停（正常一帧内停），
+        // 两个刹车：拿到 sec+ahead 之外的字幕包就停（正常一帧内停），
         // 或者单帧最多花 12ms（极端情况下不把 UI 线程拖住）。
         if (av_read_frame(m_sfmt, pkt) < 0) break;
         if (pkt->stream_index == idx) {
@@ -290,7 +318,7 @@ void Player::PumpSubs(double sec, bool force) {
             if (p >= sec - 3.0) DecodeSubPacket(pkt);
             m_subCursor = p;
             av_packet_unref(pkt);
-            if (p > sec + 2.5) break;
+            if (p > sec + ahead) break;
         } else {
             av_packet_unref(pkt);
         }
@@ -305,8 +333,7 @@ void Player::RefillSubtitles(double sec) {
     if (m_duration > 0.0 && sec > m_duration) sec = m_duration;
     if (m_subSel.load() < 0) return;
     m_subRefill = 1;
-    m_seekGen.fetch_add(1);
-    PumpSubs(sec, true);
+    PumpSubs(sec, true);   // force → SubReseek：清队列 + flush 解码器 + m_seekGen++（渲染线程 FlushEvents）
     m_subRefill = 0;
 }
 
@@ -349,11 +376,10 @@ bool Player::PreInit(Gfx* gfx) {
     return m_mpv.Init(m_gfx, m_gfx->Hwnd(), WM_APP_MPV_FRAME);
 }
 
-bool Player::Open(const std::wstring& path, Gfx* gfx, Audio* audio, double start) {
+bool Player::Open(const std::wstring& path, Gfx* gfx, double start) {
     Close();
     m_path = path;
     m_gfx = gfx;
-    m_audio = audio;
     if (!m_gfx || !m_gfx->Dev()) return false;
     if (!m_mpv.Inited()) {
         if (!m_mpv.Init(m_gfx, m_gfx->Hwnd(), WM_APP_MPV_FRAME)) return false;
@@ -374,7 +400,6 @@ bool Player::Open(const std::wstring& path, Gfx* gfx, Audio* audio, double start
     m_vH = m_mpv.Height();
     m_duration = m_mpv.Duration();
     m_fps = m_mpv.Fps();
-    m_hasAudio = false;      // 按策略：音频不参与（mpv 那边 aid=no）
     m_metaDirty = true;
 
     m_preview = false;
@@ -388,6 +413,7 @@ bool Player::Open(const std::wstring& path, Gfx* gfx, Audio* audio, double start
     m_seekGen.fetch_add(1);
     m_subRefill = 0;
     m_subCursor = -1e18;
+    m_subPos = -1e18;
     m_subSel = -1;
     m_mpv.SetSpeed(1.0);
     m_mpv.SetPaused(false);
@@ -445,8 +471,8 @@ void Player::Close() {
     m_preview = false;
     m_waitMpv = -1.0;
     m_scrubbing = false;
-    m_hasAudio = false;
     m_subCursor = -1e18;
+    m_subPos = -1e18;
     // 播放头归零：没有片就没有位置。m_lastFrameAt 也一起作废（"从没见过画面"），
     // 所以之后的 Clock() 一律返回 0，直到下一部片真的画出第一帧。
     SetClock(0.0);
@@ -545,12 +571,55 @@ void Player::SeekRelative(double d) {
 }
 
 void Player::SetSpeed(double s) {
+    if (s < 0.1) s = 0.1;
+    if (s > 100.0) s = 100.0;   // mpv speed 属性上限 100.0，UI 层同步夹紧避免显示假值
     SetClock(Clock());   // 换速率前先把当前位置固化：否则基准还是旧的，位置会跳一下
     m_speed = s;
     m_mpv.SetSpeed(s);
 }
 
 void Player::SetMuted(bool v) { m_mpv.SetMuted(v); }
+void Player::SetVolume(double v) {
+    if (v < 0.0) v = 0.0;
+    if (v > 100.0) v = 100.0;
+    m_mpv.SetVolume(v);
+}
+
+void Player::SetAudio(bool on) {
+    m_mpv.SetAudio(on);
+}
+
+void Player::RefreshAudioTracks() {
+    m_mpv.RefreshAudioTracks();
+}
+
+std::vector<MpvAudioTrack> Player::AudioTracks() const {
+    return m_mpv.AudioTracks();
+}
+
+void Player::RefreshAudioDevices() {
+    std::vector<MpvAudioDevice> devs = m_mpv.AudioDevices();
+    std::string cur = m_mpv.AudioDevice();
+    std::lock_guard<std::mutex> lk(m_audioDevMtx);
+    m_audioDevices = std::move(devs);
+    m_audioDevice = std::move(cur);
+}
+
+std::vector<MpvAudioDevice> Player::AudioDevices() const {
+    std::lock_guard<std::mutex> lk(m_audioDevMtx);
+    return m_audioDevices;
+}
+
+std::string Player::AudioDevice() const {
+    std::lock_guard<std::mutex> lk(m_audioDevMtx);
+    return m_audioDevice;
+}
+
+void Player::SetAudioDevice(const std::string& name) {
+    m_mpv.SetAudioDevice(name);
+    std::lock_guard<std::mutex> lk(m_audioDevMtx);
+    m_audioDevice = name.empty() ? "auto" : name;
+}
 
 void Player::SetLoop(bool v) {
     m_loop = v;
@@ -558,10 +627,6 @@ void Player::SetLoop(bool v) {
 }
 
 bool Player::AtEnd() const { return !m_preview.load() && m_mpv.Eof(); }
-
-bool Player::ScrubMoving() const {
-    return m_scrubbing.load() && (NowSeconds() - m_lastScrubMove) < 0.15;
-}
 
 // 拖动预览：画面**只认 mpv**，而且每一记 seek 都是精确的（absolute+exact）。
 //
@@ -584,7 +649,6 @@ void Player::Scrub(double sec) {
     m_previewPts = sec;
     m_preview = true;
     m_scrubWant = sec;
-    m_lastScrubMove = NowSeconds();
     SetClock(sec);       // 拖到哪儿播放头就在哪儿；拖动中 m_scrubbing 让它一律不外推
     PumpScrubSeek();
 }
@@ -597,7 +661,14 @@ void Player::PumpScrubSeek() {
     const double fps = m_fps.load() > 1.0 ? m_fps.load() : 25.0;
     if (m_scrubSent >= 0.0 && std::fabs(want - m_scrubSent) <= 0.35 / fps) return;
     m_scrubSent = want;
-    m_mpv.SeekExact(want);
+    // 播放头按 round(pos*fps)/fps 钉帧格；mpv 的 exact seek 判据是
+    // `img->pts >= hrseek_pts - 0.005`（video.c::video_output_image），即选「pts >= 目标-5ms」的第一帧。
+    // 直接把帧边界 want 发过去，目标早于边界 5ms 以内的帧会被跳过 → 落到下一帧（鼠标一动播放头多进一帧）。
+    // 因此把目标定在「本帧格下边界 + 5ms」：减去 mpv 的 5ms 容差后，门槛正好是 round 的帧格下边界
+    // (N-0.5)/fps —— 第一帧落在该格里的画面被选中，上一格最后一帧不会越过门槛。
+    double target = want - 0.5 / fps + 0.005;
+    if (target < 0.0) target = 0.0;
+    m_mpv.SeekExact(target);
 }
 
 // 松手：画面仍然只认 mpv，位置就停在松手那一格（不再等"落地"再交还，也没有第二个源可交还）。

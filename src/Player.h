@@ -17,8 +17,6 @@ extern "C" {
 #include "libavutil/hwcontext_d3d11va.h"
 }
 
-class Audio;
-
 struct VidFrameInfo {
     ID3D11Texture2D* tex = nullptr;
     UINT slice = 0;
@@ -41,12 +39,11 @@ public:
     bool PreInit(Gfx* gfx);
     // start：续播位置（秒，0 = 从头）。交给 mpv 的 loadfile 作为 per-file 选项，
     // 不是"开完再 seek"——后者第一帧必然是 0 秒那一格，用户会看见一次跳。
-    bool Open(const std::wstring& path, Gfx* gfx, Audio* audio, double start = 0.0);
+    bool Open(const std::wstring& path, Gfx* gfx, double start = 0.0);
     void Close();
 
     bool Opened() const { return m_open.load(); }
     bool HasVideo() const { return m_vW > 0; }
-    bool HasAudio() const { return m_hasAudio.load(); }
     double Duration() const { return m_duration; }
     double Fps() const { return m_fps.load(); }
     int Width() const { return m_vW; }
@@ -68,8 +65,6 @@ public:
     void EndScrub(double sec);             // 松手：mpv 精确跳一次，落地后画面交回 mpv
     void PumpScrubSeek();                  // 拖动中把 mpv 的精确 seek「单飞」地推到光标处
     bool Scrubbing() const { return m_scrubbing.load(); }
-    // 拖动中（最近 150ms 内有移动）：只有这种时候才允许拿 mpv 的近似画面顶替精确格
-    bool ScrubMoving() const;
     double Speed() const { return m_speed.load(); }
     bool   Paused() const { return m_paused.load(); }
     bool   Eof() const { return m_mpv.Eof(); }
@@ -81,6 +76,19 @@ public:
     void SeekRelative(double d);
     void SetSpeed(double s);
     void SetMuted(bool v);
+    void SetVolume(double v);       // mpv volume 0~100
+    void SetAudio(bool on);         // mpv aid=auto / no
+    // mpv 音频轨（track-list 里的 audio 项，缓存线程安全；渲染线程每帧只读原子计数/下标）
+    void RefreshAudioTracks();
+    std::vector<MpvAudioTrack> AudioTracks() const;
+    int AudioTrackCount() const { return m_mpv.AudioTrackCount(); }
+    int AudioTrackSel() const { return m_mpv.AudioTrackSel(); }
+    void SetAudioTrack(int id) { m_mpv.SetAudioTrack(id); }
+    // 音频设备：mpv 同步属性只在 UI 线程读（RefreshAudioDevices），这里缓存供渲染线程安全取。
+    void RefreshAudioDevices();
+    std::vector<MpvAudioDevice> AudioDevices() const;
+    std::string AudioDevice() const;
+    void SetAudioDevice(const std::string& name);
     // 循环：交给 mpv 的 loop-file（无缝，不用我们每圈重新 seek）。开关状态存在 Player 里，
     // 换片时 Open 会重新套一遍——否则换第二个文件循环就丢了。
     void SetLoop(bool v);
@@ -128,6 +136,7 @@ public:
     // SubStreams() 返回拷贝——后台线程随时可能写它。
     bool SubStreamsReady() const { return m_subReady.load(); }
     std::vector<SubStreamInfo> SubStreams() const;
+    int  SubCount() const { return m_subCount.load(); }
     int  SubSel() const { return m_subSel.load(); }
     std::string SubHeader();
     void SetSubStream(int i);
@@ -151,8 +160,8 @@ private:
     bool OpenSubCodec(int i);
     void CloseSubCodec();
     void DecodeSubPacket(AVPacket* pkt);
-    void PumpSubs(double sec, bool force = false);   // 顺序往前读，读到 sec+2.5s 收手（每帧一小段）
-    void SubReseek(double sec);         // 摆到 sec-3s（字幕是事件，得补上跨关键帧的那句）
+    void PumpSubs(double sec, bool force = false);   // 顺序往前读，读到 sec+ahead 收手；只有播放头真跳了才重定位
+    void SubReseek(double sec);         // 摆到 sec-3s + 清队列/flush 解码器/m_seekGen++（渲染线程 FlushEvents）
 
     // ── 播放头 ─────────────────────────────────────────────────────────────
     double ClockLocked() const;        // 调用方必须已持 m_clockMtx
@@ -161,18 +170,20 @@ private:
     double PtsToSec(AVStream* st, int64_t pts) const;
 
     Mpv m_mpv;
+    mutable std::mutex m_audioDevMtx;
+    std::vector<MpvAudioDevice> m_audioDevices;
+    std::string m_audioDevice = "auto";
     std::wstring m_path;
     Gfx* m_gfx = nullptr;
-    Audio* m_audio = nullptr;
     std::atomic<bool> m_open{ false };
     std::atomic<bool> m_metaDirty{ false };   // 时长/帧率还没到齐（异步 loadfile 的尾巴）
-    std::atomic<bool> m_hasAudio{ false };
 
 
     // 字幕专用解封装（自己一套，和画面互不相干）
     AVFormatContext* m_sfmt = nullptr;
     std::vector<SubStreamInfo> m_subStreams;
     std::atomic<int> m_subSel{ -1 };
+    std::atomic<int> m_subCount{ 0 };
     AVCodecContext* m_sctx = nullptr;          // 只由 m_subReadMtx 持有者使用
     std::mutex m_subMtx;                       // 队列/头/计数
     mutable std::mutex m_subReadMtx;           // m_sfmt + m_sctx + m_subStreams 的读取权
@@ -192,7 +203,8 @@ private:
     std::atomic<int> m_subQn{ 0 };
     std::atomic<int> m_subRefill{ 0 };
     std::atomic<uint64_t> m_seekGen{ 0 };
-    double m_subCursor = -1e18;                // 顺序读取游标（秒）
+    double m_subCursor = -1e18;                // 解封装已读到的最后一句字幕 PTS（秒，可远在播放头前面）
+    double m_subPos = -1e18;                   // 上次 PumpSubs 看到的播放头位置（只用于判断是否发生跳变）
     int m_subIdx = -1;                         // 当前字幕轨在 m_sfmt 里的流索引（seek 用）
     std::string m_subHeader;
 
@@ -203,11 +215,9 @@ private:
     // 预览
     std::atomic<bool> m_preview{ false };
     std::atomic<double> m_previewPts{ 0.0 };
-    std::atomic<double> m_scrubbing{ false };
+    std::atomic<bool> m_scrubbing{ false };
     std::atomic<double> m_waitMpv{ -1.0 };     // 等 mpv 落到的位置（<0 表示没有待办的）
     double m_waitDeadline = 0.0;               // 落地超时：到点就直接把画面交回 mpv，别永远等
-    double m_lastScrubSeek = 0.0;              // （关键帧占位 seek 的节流时刻，已弃用）
-    double m_lastScrubMove = 0.0;              // 拖动中最后一次移动的时刻（判断"还在动"）
     // 拖动中的目标时刻 + 最近一次已经发给 mpv 的时刻。单飞：在途就不再发，
     // 回来之后再发最新的那个（合并中间所有中间态，只追光标现在的位置）。
     std::atomic<double> m_scrubWant{ -1.0 };

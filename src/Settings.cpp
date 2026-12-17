@@ -2,6 +2,7 @@
 
 #include <cwchar>
 #include <cwctype>
+#include <algorithm>
 #include <vector>
 
 // 为什么不用 GetPrivateProfile* / WritePrivateProfile*：
@@ -142,6 +143,36 @@ bool FindValue(const std::vector<std::wstring>& ls, const wchar_t* sec, const wc
     return false;
 }
 
+// 解析 [theme] accent：#RRGGBB / #RGB。十六进制里把字母 O 当 0 容忍（常见手抄笔误）。
+bool ParseAccent(const std::wstring& raw, uint32_t& outRgb, std::wstring* outHex = nullptr) {
+    std::wstring h = Trim(raw);
+    if (h.empty()) return false;
+    if (h[0] == L'#') h.erase(h.begin());
+    if (h.size() != 6 && h.size() != 3) return false;
+    auto hexDigit = [](wchar_t c) -> int {
+        if (c >= L'0' && c <= L'9') return c - L'0';
+        if (c == L'O' || c == L'o') return 0;
+        if (c >= L'a' && c <= L'f') return 10 + (c - L'a');
+        if (c >= L'A' && c <= L'F') return 10 + (c - L'A');
+        return -1;
+    };
+    int d[6] = { 0, 0, 0, 0, 0, 0 };
+    for (size_t i = 0; i < h.size(); ++i) {
+        d[i] = hexDigit(h[i]);
+        if (d[i] < 0) return false;
+    }
+    int r, g, b;
+    if (h.size() == 3) { r = d[0] * 17; g = d[1] * 17; b = d[2] * 17; }
+    else { r = d[0] * 16 + d[1]; g = d[2] * 16 + d[3]; b = d[4] * 16 + d[5]; }
+    outRgb = (uint32_t(r) << 16) | (uint32_t(g) << 8) | uint32_t(b);
+    if (outHex) {
+        wchar_t buf[16];
+        swprintf(buf, 16, L"#%02X%02X%02X", r, g, b);
+        *outHex = buf;
+    }
+    return true;
+}
+
 int ToInt(const std::vector<std::wstring>& ls, const wchar_t* sec, const wchar_t* key, int dflt) {
     std::wstring v;
     if (!FindValue(ls, sec, key, v) || v.empty()) return dflt;
@@ -215,16 +246,37 @@ const wchar_t* kTemplate = LR"(; VideoPlayer 配置 —— 这个文件可以手
 ;   画面右键     未缩放 → 实际尺寸（1 视频像素 = 1 屏幕像素）；已缩放（含实际尺寸）→ 适配窗口
 ;   底栏右键     全片铺满 ←→ 放大到上限（一格一帧，画面上约 max_frames 帧，见 [seek]）
 ;   拖边/拖角    自由改比例；按住 Shift 才把窗口锁在视频比例上
-;   画面左键拖   没缩放时移窗；缩放后平移画面
+;   画面左键单击 播放 / 暂停（松手没拖且按住不足 500ms，等 dblclick_ms 确认不是双击后生效）
+;   画面左键拖   没缩放时移窗；缩放后平移画面（鼠标移动越过系统拖动阈值后才开始）
+;   右键声音     弹出音频设备列表，选择音频输出设备
 ;   滚轮         画面上 = 缩放画面；底栏轨道上 = 缩放时间轴
 ;   滚轮按拖     平移时间轴（不改播放位置）
 ;
 ; [playback] 播放状态
 ;   loop                   1 = 循环当前片（0 = 播完接下一个）
-;   muted                  1 = 静音
+;   muted                  1 = 静音；0（默认）= 不静音
 ;   hud_hidden             1 = 启动时隐藏底栏（Ctrl 切换时自动记）
+;   hud_reserve            1（默认）= 底栏占位：底部留 100px 黑底，画面不占这块；
+;                          0 = 进度板悬浮在画面上，画面铺满整个窗口
+;   hud_autohide_ms        进度板自动隐藏毫秒，默认 3000；0 = 关闭
+;                          只在 hud_reserve=0（画面满窗）且播放中生效；暂停时进度板常显；
+;                          鼠标移动立即恢复，鼠标停在进度板上方时不隐藏；Ctrl 硬隐藏优先
+;   cursor_hide_ms         鼠标指针自动隐藏毫秒，默认 2000；0 = 关闭
+;                          鼠标移动立即恢复；鼠标停在进度板上方时不隐藏
+;   side_arrows            1（默认）= 画面左右悬停出现 ◀ / ▶ 翻页箭头（与 A/Z 同功能）；0 = 关闭
+;   save_pos_on_close      1（默认）= 自动保存视频进度（换片前 / 关窗口时写进 VideoPlayer.db）；
+;                          0 = 不自动保存，已有的过期存档 .db 不清除（本地续播仍读取旧记录）
+;   volume                 音量 0~100，默认 100。单击声音图标：静音/取消静音；
+;                          声音图标仅单击：静音/取消静音；声音图标右侧常显 0~100% 音量条（点击跳转、拖动调音量）
+;   audio                  1（默认）= 启用音轨（mpv 解码并输出声音）；0 = 不解码音轨，仅画面
+;   audio_device           音频输出设备，默认 auto（自动选择）。右键底栏声音图标可选择，选中后自动记到这里
 ;   resume                 1 = 双击同一部片从上次停的地方继续（A/Z 换片、连播不续播）
 ;                          位置存在同目录的 VideoPlayer.db 里，删了那个文件就是"全部从零"
+;   speed_step             点底栏 « / » 按钮（及按住连发）的调速步长，默认 1.0（±1.0）
+;                          （例如 0.25 就是每次 ±0.25；x1.0 数字单击/按住固定 ±0.1；
+;                           右键 x1.0 随时回 x1.0）
+;   speed_max              播放速度上限，默认 50（x50），范围 0.1 ~ 100（mpv 上限 100）
+;   key_speed_step         键盘 + / - 的调速步长，默认 2.0（±2.0）
 ;
 ; [diag] 起播计时（排查"打开后黑底多久"用，平时不用管）
 ;   startup                1 = 每次启动把下面五个毫秒数写回本文件，0 = 不写
@@ -237,15 +289,22 @@ const wchar_t* kTemplate = LR"(; VideoPlayer 配置 —— 这个文件可以手
 ;   ms_video               程序写：mpv 的第一格画面真上屏（不是 HUD 空帧）。与 ms_first 的差
 ;                          = 窗口已经出现、画面还没来的那段"干等"。要重测就把这行删掉
 ;
+; [theme] 界面强调色
+;   accent                 仅底栏（进度/播放/倍速/循环/播放头）的强调色，十六进制 #RRGGBB，默认 #6E7B6C（灰绿）；F1/F2/弹出面板一律白色
+;
 ; [subtitle] 字幕
-;   px                     字号增量（屏幕像素，Alt + / - 每次 2px）
+;   px                     字号增量（屏幕像素，Alt + / - 每次按 step 加减）
+;   step                   Alt + / - 每次放大/缩小的像素（默认 2，范围 1 ~ 50）
 ;   shift                  垂直位移（像素，正数往上，Alt ↑ / ↓ 每次 2px）
 ;
-; [seek] 键盘快进退，按「片长的百分比」算
+; [seek] 键盘快进退：秒 / 片长比例二选一（mode 互斥）
+;   mode                   seconds（默认，按秒）或 percent（按片长百分比）
+;   left_sec               ← / → 一次跳多少秒（默认 5，范围 0.1 ~ 3600）
+;   up_sec                 ↑ / ↓ 一次跳多少秒（默认 20，范围 0.1 ~ 3600）
 ;   left_pct               ← / → 一次跳多少 %（默认 0.05，即万分之五）
 ;   up_pct                 ↑ / ↓ 一次跳多少 %（默认 10）
 ;   例：2 小时的片，left_pct=0.05 一跳约 3.6 秒；up_pct=10 就是 12 分钟。
-;   可以写小数，例如 0.05 / 2.5。
+;   可以写小数，例如 0.05 / 2.5。两套数值都会保存，切模式不丢另一套。
 ;   max_frames            时间轴放大到上限时，画面上能看到的帧数（默认 60，一格 = 一帧）。
 ;                         越小放得越大（每格越宽），越大一次看到的帧越多。范围 2 ~ 500。
 ;                         底栏右键「放大到上限」和滚轮缩放的最深都认这个数。
@@ -258,13 +317,6 @@ const wchar_t* kTemplate = LR"(; VideoPlayer 配置 —— 这个文件可以手
 ;                         0 = 立即响应（双击会先触发一次暂停）；数值越小越跟手
 ;   写错或留空就按默认：esc=1、dblclick=fullscreen、enter=fullscreen、dblclick_ms=200。
 ;
-; [cache] 帧仓（已解码的画面留多少在显存里）
-;   px                     入仓帧宽度，默认 0 = 跟随窗口（仓里的帧和屏幕 1:1，不糊也不浪费）。
-;                          帧一解出来就在显卡里缩到这个宽度再进仓，所以仓里装的是「缩过的画面」：
-;                          4K 片开在 1920 窗口里，一帧从 12.7MB 降到 3.1MB，一仓多装 4 倍，
-;                          逐格前后走不用再碰解封装。写死一个数（如 1280）就更浅但更省显存。
-;   mb                     单位 MB，默认 256。装的是播放头身后 1 秒 + 身前 8 帧，超了按远近淘汰。
-;                          数值越大，来回点格越不吃力；显存不够时改小。
 
 [window]
 maximized=0
@@ -274,15 +326,33 @@ restore_pos=1
 
 [playback]
 loop=1
-muted=1
+muted=0
 hud_hidden=0
+hud_reserve=1
+hud_autohide_ms=3000
+cursor_hide_ms=2000
+side_arrows=1
+save_pos_on_close=1
+volume=100
+audio=1
+audio_device=auto
 resume=1
+speed_step=1
+speed_max=50
+key_speed_step=2
+
+[theme]
+accent=#6E7B6C
 
 [subtitle]
 px=0
+step=2
 shift=0
 
 [seek]
+mode=seconds
+left_sec=5
+up_sec=20
 left_pct=0.05
 up_pct=10
 max_frames=60
@@ -292,10 +362,6 @@ esc=1
 dblclick=fullscreen
 enter=fullscreen
 dblclick_ms=200
-
-[cache]
-px=0
-mb=256
 
 [diag]
 startup=0
@@ -324,9 +390,47 @@ void Settings::Load() {
     maximized = ToInt(ls, L"window", L"maximized", 0) != 0;
     fullscreen = ToInt(ls, L"window", L"fullscreen", 0) != 0;
     loop = ToInt(ls, L"playback", L"loop", 1) != 0;
-    muted = ToInt(ls, L"playback", L"muted", 1) != 0;
+    muted = ToInt(ls, L"playback", L"muted", 0) != 0;
     hudHidden = ToInt(ls, L"playback", L"hud_hidden", 0) != 0;
+    hudReserve = ToInt(ls, L"playback", L"hud_reserve", 1) != 0;
+    hudAutoHideMs = ToInt(ls, L"playback", L"hud_autohide_ms", 3000);
+    if (hudAutoHideMs < 0) hudAutoHideMs = 0;
+    if (hudAutoHideMs > 60000) hudAutoHideMs = 60000;
+    cursorHideMs = ToInt(ls, L"playback", L"cursor_hide_ms", 2000);
+    if (cursorHideMs < 0) cursorHideMs = 0;
+    if (cursorHideMs > 60000) cursorHideMs = 60000;
+    sideArrows = ToInt(ls, L"playback", L"side_arrows", 1) != 0;
+    savePosOnClose = ToInt(ls, L"playback", L"save_pos_on_close", 1) != 0;
+    volume = ToInt(ls, L"playback", L"volume", 100);
+    if (volume < 0) volume = 0;
+    if (volume > 100) volume = 100;
+    audio = ToInt(ls, L"playback", L"audio", 1) != 0;
+    {
+        std::wstring v;
+        if (FindValue(ls, L"playback", L"audio_device", v)) {
+            v = Trim(v);
+            if (!v.empty()) audioDevice = v;
+        }
+    }
     resume = ToInt(ls, L"playback", L"resume", 1) != 0;
+    {
+        std::wstring v;
+        if (FindValue(ls, L"playback", L"speed_step", v) && !v.empty()) {
+            wchar_t* end = nullptr;
+            const double d = wcstod(v.c_str(), &end);
+            if (end != v.c_str() && d > 0.0 && d <= 10.0) speedStep = d;
+        }
+        if (FindValue(ls, L"playback", L"speed_max", v) && !v.empty()) {
+            wchar_t* end = nullptr;
+            const double d = wcstod(v.c_str(), &end);
+            if (end != v.c_str() && d >= 0.1 && d <= 100.0) speedMax = d;
+        }
+        if (FindValue(ls, L"playback", L"key_speed_step", v) && !v.empty()) {
+            wchar_t* end = nullptr;
+            const double d = wcstod(v.c_str(), &end);
+            if (end != v.c_str() && d > 0.0 && d <= 100.0) keySpeedStep = d;
+        }
+    }
     diagStartup = ToInt(ls, L"diag", L"startup", 0) != 0;
     msGfx = ToInt(ls, L"diag", L"ms_gfx", 0);
     msMpv = ToInt(ls, L"diag", L"ms_mpv", 0);
@@ -334,8 +438,42 @@ void Settings::Load() {
     msTotal = ToInt(ls, L"diag", L"ms_total", 0);
     msSwitch = ToInt(ls, L"diag", L"ms_switch", 0);
     msVideo = ToInt(ls, L"diag", L"ms_video", 0);
+    {
+        accentRgb = kAccentDefault;
+        accentText = L"#6E7B6C";
+        std::wstring v;
+        if (FindValue(ls, L"theme", L"accent", v)) {
+            uint32_t rgb = 0;
+            std::wstring hex;
+            if (ParseAccent(v, rgb, &hex)) { accentRgb = rgb; accentText = hex; }
+        }
+    }
     subPx = ToInt(ls, L"subtitle", L"px", 0);
+    subStep = ToInt(ls, L"subtitle", L"step", 2);
+    if (subStep < 1) subStep = 1;
+    if (subStep > 50) subStep = 50;
     subShift = ToInt(ls, L"subtitle", L"shift", 0);
+    seekUseSeconds = true;
+    {
+        std::wstring v;
+        if (FindValue(ls, L"seek", L"mode", v)) {
+            v = Trim(v);
+            if (_wcsicmp(v.c_str(), L"percent") == 0) seekUseSeconds = false;
+            else if (_wcsicmp(v.c_str(), L"seconds") == 0) seekUseSeconds = true;
+        }
+        auto readSec = [&](const wchar_t* key, double& dst) {
+            std::wstring sv;
+            if (FindValue(ls, L"seek", key, sv) && !sv.empty()) {
+                wchar_t* end = nullptr;
+                const double d = wcstod(sv.c_str(), &end);
+                if (end != sv.c_str() && d >= 0.1 && d <= 3600.0) dst = d;
+            }
+        };
+        readSec(L"left_sec", seekSecLeft);
+        readSec(L"up_sec", seekSecUp);
+    }
+    seekSecLeft = std::clamp(seekSecLeft, 0.1, 3600.0);
+    seekSecUp = std::clamp(seekSecUp, 0.1, 3600.0);
     seekPctLeft = ToPct(ls, L"seek", L"left_pct", 0.05);
     seekPctUp = ToPct(ls, L"seek", L"up_pct", 10.0);
     seekMaxFrames = ToInt(ls, L"seek", L"max_frames", 60);
@@ -360,13 +498,6 @@ void Settings::Load() {
     }
     if (seekMaxFrames < 2) seekMaxFrames = 2;
     if (seekMaxFrames > 500) seekMaxFrames = 500;
-    cacheMB = ToInt(ls, L"cache", L"mb", 256);
-    if (cacheMB < 32) cacheMB = 32;
-    if (cacheMB > 2048) cacheMB = 2048;
-    cachePx = ToInt(ls, L"cache", L"px", 0);
-    if (cachePx < 0) cachePx = 0;
-    if (cachePx > 7680) cachePx = 7680;
-    if (cachePx > 0 && cachePx < 320) cachePx = 320;
 }
 
 void Settings::Save() const {
@@ -386,7 +517,7 @@ void Settings::Save() const {
     auto putp = [&](const wchar_t* sec, const wchar_t* key, double v) {
         wchar_t s[32];
         swprintf_s(s, L"%g", v);     // 注意：wsprintf 不支持 %g（会写出一个 "g"），浮点必须 swprintf_s
-        putOnce(sec, key, s);
+        put(sec, key, s);
     };
 
     if (hasRect) {
@@ -400,8 +531,18 @@ void Settings::Save() const {
     puti(L"playback", L"loop", loop ? 1 : 0);
     puti(L"playback", L"muted", muted ? 1 : 0);
     puti(L"playback", L"hud_hidden", hudHidden ? 1 : 0);
-    // resume 是用户偏好：程序从不改它，只补缺（运行中手改 0 不该被关窗时的旧值打回去）
-    putOnce(L"playback", L"resume", resume ? L"1" : L"0");
+    put(L"playback", L"hud_reserve", hudReserve ? L"1" : L"0");
+    put(L"playback", L"hud_autohide_ms", std::to_wstring(hudAutoHideMs));
+    put(L"playback", L"cursor_hide_ms", std::to_wstring(cursorHideMs));
+    put(L"playback", L"side_arrows", sideArrows ? L"1" : L"0");
+    put(L"playback", L"save_pos_on_close", savePosOnClose ? L"1" : L"0");
+    puti(L"playback", L"volume", volume);
+    put(L"playback", L"audio", audio ? L"1" : L"0");
+    put(L"playback", L"audio_device", audioDevice);
+    put(L"playback", L"resume", resume ? L"1" : L"0");
+    putp(L"playback", L"speed_step", speedStep);
+    putp(L"playback", L"speed_max", speedMax);
+    putp(L"playback", L"key_speed_step", keySpeedStep);
     // 起播计时：只有开关开着才写这几行（关着时连 key 都不出现，ini 保持干净）
     if (diagStartup) {
         put(L"diag", L"startup", L"1");
@@ -415,23 +556,22 @@ void Settings::Save() const {
         // 关掉时要把 1 改回 0：用 putOnce 会让"运行中手改成 0"永远关不掉（值留在文件里下次又读成 1）
         put(L"diag", L"startup", L"0");
     }
+    put(L"theme", L"accent", accentText);
     puti(L"subtitle", L"px", subPx);
+    puti(L"subtitle", L"step", subStep);
     puti(L"subtitle", L"shift", subShift);
+    put(L"seek", L"mode", seekUseSeconds ? L"seconds" : L"percent");
+    putp(L"seek", L"left_sec", seekSecLeft);
+    putp(L"seek", L"up_sec", seekSecUp);
     putp(L"seek", L"left_pct", seekPctLeft);
     putp(L"seek", L"up_pct", seekPctUp);
-    putOnce(L"seek", L"max_frames", std::to_wstring(seekMaxFrames));
-    putOnce(L"window", L"restore_size", restoreSize ? L"1" : L"0");
-    putOnce(L"window", L"restore_pos", restorePos ? L"1" : L"0");
-    putOnce(L"keys", L"esc", escKey ? L"1" : L"0");
-    putOnce(L"keys", L"dblclick", dblclickFullscreen ? L"fullscreen" : L"maximize");
-    putOnce(L"keys", L"enter", enterFullscreen ? L"fullscreen" : L"maximize");
-    putOnce(L"keys", L"dblclick_ms", std::to_wstring(dblclickMs));
-    wchar_t mb[16];
-    swprintf_s(mb, L"%d", cacheMB);
-    putOnce(L"cache", L"mb", mb);
-    wchar_t cpx[16];
-    swprintf_s(cpx, L"%d", cachePx);
-    putOnce(L"cache", L"px", cpx);
+    put(L"seek", L"max_frames", std::to_wstring(seekMaxFrames));
+    put(L"window", L"restore_size", restoreSize ? L"1" : L"0");
+    put(L"window", L"restore_pos", restorePos ? L"1" : L"0");
+    put(L"keys", L"esc", escKey ? L"1" : L"0");
+    put(L"keys", L"dblclick", dblclickFullscreen ? L"fullscreen" : L"maximize");
+    put(L"keys", L"enter", enterFullscreen ? L"fullscreen" : L"maximize");
+    put(L"keys", L"dblclick_ms", std::to_wstring(dblclickMs));
 
     WriteText(path_, JoinLines(ls));
 }

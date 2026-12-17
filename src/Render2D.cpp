@@ -666,3 +666,20 @@ float Render2D::text(float x, float y, const std::wstring &s, int size, Color c,
   return adv;
 }
 
+float Render2D::text_scaled(float x, float y, const std::wstring &s, int size, Color c,
+                            const wchar_t *face, float sy) {
+  if (s.empty()) return 0;
+  float adv = 0;
+  Tex *tex = text_tex(s, size, &adv, face);
+  if (!tex || !tex->srv) return 0;
+  if (sy <= 0.0f) sy = 1.0f;
+  float uv[8];
+  uv_rect(uv, 0, 0, 1, 1);
+  const float fullH = float(tex->h);
+  const float nh = std::max(1.0f, std::round(fullH * sy));
+  const float top = std::floor(y) - 1.0f;
+  const float ny = top + (fullH - nh) * 0.5f;
+  rect_uv({std::floor(x) - 1, std::round(ny), float(tex->w), nh}, uv, c.pack(), tex);
+  return adv;
+}
+

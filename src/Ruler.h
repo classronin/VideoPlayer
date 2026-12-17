@@ -43,6 +43,8 @@ class Ruler {
 public:
     void Init(Render2D* r2d, float dpi);
     void Release() { r2d_ = nullptr; }
+    void SetPlayheadColor(RColor c) { playhead_col_ = c; }
+    RColor PlayheadColor() const { return playhead_col_; }
 
     // draw_scrub / draw_playhead 的两个调用点。VideoEditor 里后者是前者的最后一行，
     // 本项目进度填充要压在格子之上、播放头之下，所以拆成两次调用。
@@ -66,4 +68,5 @@ public:
 
 private:
     Render2D* r2d_ = nullptr;
+    RColor playhead_col_{ 0x6E, 0x7B, 0x6C, 255 };   // 强调色（App 按 ini [theme] accent 设置，默认 #6E7B6C）
 };

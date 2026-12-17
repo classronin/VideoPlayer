@@ -39,14 +39,6 @@ bool Mpv::GetDouble(const char* name, double& v) const {
     return mpv_get_property(m_mpv, name, MPV_FORMAT_DOUBLE, &v) >= 0;
 }
 
-bool Mpv::GetFlag(const char* name, bool& v) const {
-    if (!m_mpv) return false;
-    int i = 0;
-    if (mpv_get_property(m_mpv, name, MPV_FORMAT_FLAG, &i) < 0) return false;
-    v = i != 0;
-    return true;
-}
-
 bool Mpv::Init(Gfx* gfx, HWND hwnd, UINT msg) {
     m_gfx = gfx; m_hwnd = hwnd; m_msg = msg;
     if (!m_gfx || !m_gfx->Dev()) { Err("no d3d device"); return false; }
@@ -162,6 +154,7 @@ void Mpv::EventProc() {
             m_tp = 0.0;
             m_tpSeq.fetch_add(1);
             m_loaded = true;
+            RefreshAudioTracks();
             break;
         }
         case MPV_EVENT_PROPERTY_CHANGE: {
@@ -337,6 +330,12 @@ void Mpv::Close() {
     m_dur = 0.0;
     m_pendingSeek = 0;
     m_seeking = false;
+    {
+        std::lock_guard<std::mutex> lk(m_audioTrackMtx);
+        m_audioTracks.clear();
+    }
+    m_audioTrackCount = 0;
+    m_audioTrackSel = -1;
     DestroyTarget();
 }
 
@@ -378,7 +377,7 @@ void Mpv::Seek(double sec, bool exact) {
 void Mpv::SeekExact(double sec) {
     if (!m_mpv || sec < 0) return;
     char buf[64];
-    snprintf(buf, sizeof(buf), "%.3f", sec);
+    snprintf(buf, sizeof(buf), "%.6f", sec);   // 6 位小数：高帧率下 0.25 帧偏移不会被 3 位小数吃掉
     const char* cmd[] = { "seek", buf, "absolute+exact", nullptr };
     if (mpv_command_async(m_mpv, kSeekTag, cmd) >= 0) m_pendingSeek.fetch_add(1);
     m_seekSentAt = NowSeconds();
@@ -392,30 +391,6 @@ bool Mpv::SeekBusy() const {
         const_cast<Mpv*>(this)->m_pendingSeek = 0;
     }
     return m_seeking.load();
-}
-
-void Mpv::SeekKeyframe(double sec) {
-    if (!m_mpv || sec < 0) return;
-    char buf[64];
-    snprintf(buf, sizeof(buf), "%.3f", sec);
-    const char* cmd[] = { "seek", buf, "absolute+keyframes", nullptr };
-    // 异步：拖动时鼠标一动就发一次，同步版会把 UI 线程按在 core 锁上
-    mpv_command_async(m_mpv, 0, cmd);
-    m_eof = false;
-}
-
-void Mpv::StepFrames(int n) {
-    if (!m_mpv) return;
-    if (n > 0) {
-        char buf[32];
-        snprintf(buf, sizeof(buf), "%d", n);
-        Cmd({ "frame-step", buf });
-    } else if (n < 0) {
-        char buf[32];
-        snprintf(buf, sizeof(buf), "%d", n);
-        Cmd({ "frame-step", buf, "seek" });
-    }
-    m_eof = false;
 }
 
 void Mpv::SetSpeed(double s) {
@@ -435,14 +410,121 @@ void Mpv::SetMuted(bool v) {
     mpv_set_property_async(m_mpv, 0, "mute", MPV_FORMAT_STRING, &val);
 }
 
+void Mpv::SetVolume(double v) {
+    if (!m_mpv) return;
+    mpv_set_property_async(m_mpv, 0, "volume", MPV_FORMAT_DOUBLE, &v);
+}
+
 void Mpv::SetAudio(bool on) {
     if (!m_mpv) return;
     const char* val = on ? "auto" : "no";
     mpv_set_property_async(m_mpv, 0, "aid", MPV_FORMAT_STRING, &val);
 }
 
-void Mpv::SetOptionAtRuntime(const char* name, const char* val) {
-    if (m_mpv && name && val) mpv_set_property_async(m_mpv, 0, name, MPV_FORMAT_STRING, &val);
+// 照 mpv select.lua 的 track-list 字段读取音频轨；只在事件线程 / UI 线程调用。
+void Mpv::RefreshAudioTracks() {
+    std::vector<MpvAudioTrack> out;
+    int sel = -1;
+    if (m_mpv) {
+        mpv_node node{};
+        if (mpv_get_property(m_mpv, "track-list", MPV_FORMAT_NODE, &node) >= 0) {
+            if (node.format == MPV_FORMAT_NODE_ARRAY && node.u.list) {
+                mpv_node_list* arr = node.u.list;
+                for (int i = 0; i < arr->num; ++i) {
+                    mpv_node& it = arr->values[i];
+                    if (it.format != MPV_FORMAT_NODE_MAP || !it.u.list) continue;
+                    MpvAudioTrack t;
+                    std::string type;
+                    for (int j = 0; j < it.u.list->num; ++j) {
+                        const char* key = it.u.list->keys[j];
+                        mpv_node& v = it.u.list->values[j];
+                        if (!key) continue;
+                        if (v.format == MPV_FORMAT_STRING && v.u.string) {
+                            if (strcmp(key, "type") == 0) type = v.u.string;
+                            else if (strcmp(key, "title") == 0) t.title = v.u.string;
+                            else if (strcmp(key, "lang") == 0) t.lang = v.u.string;
+                            else if (strcmp(key, "codec") == 0) t.codec = v.u.string;
+                            else if (strcmp(key, "codec-profile") == 0) t.profile = v.u.string;
+                        } else if (v.format == MPV_FORMAT_INT64 && v.u.int64) {
+                            if (strcmp(key, "id") == 0) t.id = (int)v.u.int64;
+                            else if (strcmp(key, "demux-channel-count") == 0) t.channels = (int)v.u.int64;
+                            else if (strcmp(key, "demux-samplerate") == 0) t.samplerate = (int)v.u.int64;
+                        } else if (v.format == MPV_FORMAT_FLAG) {
+                            if (strcmp(key, "selected") == 0) t.selected = v.u.flag != 0;
+                            else if (strcmp(key, "external") == 0) t.external = v.u.flag != 0;
+                        }
+                    }
+                    if (type != "audio") continue;
+                    if (t.selected && sel < 0) sel = (int)out.size();
+                    out.push_back(std::move(t));
+                }
+            }
+            mpv_free_node_contents(&node);
+        }
+    }
+    std::lock_guard<std::mutex> lk(m_audioTrackMtx);
+    m_audioTracks = std::move(out);
+    m_audioTrackCount = (int)m_audioTracks.size();
+    m_audioTrackSel = (sel >= 0 && sel < (int)m_audioTracks.size()) ? sel : -1;
+}
+
+std::vector<MpvAudioTrack> Mpv::AudioTracks() const {
+    std::lock_guard<std::mutex> lk(m_audioTrackMtx);
+    return m_audioTracks;
+}
+
+void Mpv::SetAudioTrack(int id) {
+    if (!m_mpv) return;
+    const std::string valStr = id < 0 ? "no" : std::to_string(id);
+    const char* val = valStr.c_str();
+    mpv_set_property_async(m_mpv, 0, "aid", MPV_FORMAT_STRING, &val);
+    std::lock_guard<std::mutex> lk(m_audioTrackMtx);
+    int sel = -1;
+    for (int i = 0; i < (int)m_audioTracks.size(); ++i) {
+        m_audioTracks[(size_t)i].selected = (id >= 0 && m_audioTracks[(size_t)i].id == id);
+        if (m_audioTracks[(size_t)i].selected) sel = i;
+    }
+    m_audioTrackSel = sel;
+}
+
+std::vector<MpvAudioDevice> Mpv::AudioDevices() const {
+    std::vector<MpvAudioDevice> out;
+    if (!m_mpv) return out;
+    mpv_node node{};
+    if (mpv_get_property(m_mpv, "audio-device-list", MPV_FORMAT_NODE, &node) < 0) return out;
+    if (node.format == MPV_FORMAT_NODE_ARRAY && node.u.list) {
+        mpv_node_list* arr = node.u.list;
+        for (int i = 0; i < arr->num; ++i) {
+            mpv_node& it = arr->values[i];
+            if (it.format != MPV_FORMAT_NODE_MAP || !it.u.list) continue;
+            MpvAudioDevice d;
+            for (int j = 0; j < it.u.list->num; ++j) {
+                const char* key = it.u.list->keys[j];
+                mpv_node& v = it.u.list->values[j];
+                if (!key || v.format != MPV_FORMAT_STRING || !v.u.string) continue;
+                if (strcmp(key, "name") == 0) d.name = v.u.string;
+                else if (strcmp(key, "description") == 0) d.description = v.u.string;
+            }
+            if (!d.name.empty()) out.push_back(std::move(d));
+        }
+    }
+    mpv_free_node_contents(&node);
+    return out;
+}
+
+std::string Mpv::AudioDevice() const {
+    if (!m_mpv) return "auto";
+    char* s = nullptr;
+    if (mpv_get_property(m_mpv, "audio-device", MPV_FORMAT_STRING, &s) < 0) return "auto";
+    std::string r = s ? s : "auto";
+    if (s) mpv_free(s);
+    return r;
+}
+
+void Mpv::SetAudioDevice(const std::string& name) {
+    if (!m_mpv) return;
+    const char* val = name.empty() ? "auto" : name.c_str();
+    mpv_set_property_async(m_mpv, 0, "audio-device", MPV_FORMAT_STRING, &val);
 }
 
 void Mpv::Shutdown() {

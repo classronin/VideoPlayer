@@ -33,7 +33,7 @@ struct MediaRec {
     double fps = 0.0;
     double pos = 0.0;       // 上次停住的位置（秒）
     int sub = -2;           // 字幕轨序号（-1 = 关；-2 = 没有记录）
-    int audio = -2;         // 音轨序号（-2 = 没有记录；现在 mpv 是 aid=no，还没有音轨切换功能）
+    int audio = -2;         // 音轨序号（-1 = 关；-2 = 没有记录）
     long long size = 0;     // 记录时的文件字节数
     long long mtime = 0;    // 记录时的文件修改时间（unix 秒）
     bool hasMeta = false;   // 记录里的 dur/w/h/fps 与当前文件对得上（size+mtime 一致）

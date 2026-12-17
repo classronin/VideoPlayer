@@ -13,8 +13,7 @@ static const RColor frame_grid{ 0x4a, 0x4a, 0x4a, 255 };
 static const RColor seq_text_hi{ 0xff, 0xff, 0xff, 255 };       // theme.h:143
 static const RColor scrub_back{ 0x1d, 0x1d, 0x1d, 110 };        // theme.h:159（原为不透明）
 static const RColor scrub_text{ 0x99, 0x99, 0x99, 255 };        // 0x80 加亮一档
-// 用户要求播放头竖线与进度条同色：橙色（原 Blender 播放头蓝 0x47,0x72,0xb3）
-static const RColor playhead_col{ 0xff, 0x8f, 0x0d, 255 };
+// 播放头竖线与进度条同色：由 App 按 [theme] accent 设置（默认 #6E7B6C 灰绿）
 
 // ================================================================ 时间字符串
 // 原样复制 VideoEditor draw.cpp:23-56（BLI_timecode_string_from_time 的 MINIMAL 分支）
@@ -261,7 +260,7 @@ static void draw_playhead(Ruler& r, const RulerGeom& g, double playhead, double 
     const float tip_bottom = band_bot + outline;
     const float tip_half = 6.0f * btheme::scale;
 
-    const RColor fg = playhead_col;
+    const RColor fg = r.PlayheadColor();
     const RColor bg{ 0, 0, 0, 255 };  // shade(TH_BACK, -20) 的加法结果被夹到 0
 
     // stalk：先画黑色投影框（bg），再画前景（draw_roundbox_4fv_ex 的 outline 语义）。

@@ -90,8 +90,6 @@ void Sub::Shutdown() {
 
 void Sub::FreeTrack() {
   if (track_) { ass_free_track(track_); track_ = nullptr; }
-  seen_.clear();
-  seenQ_.clear();
   path_.clear();
   embedded_ = false;
   px_.clear();
@@ -111,9 +109,9 @@ bool Sub::BeginEmbedded(const std::string& header, bool assScript, int frameH) {
   // srt 等解码器给的默认头是 Arial 16，中文会掉字，所以换成我们自己的样式表（同 LoadText）
   const std::string h = (assScript && !header.empty()) ? header : BuildTextHeader(frameH);
   ass_process_codec_private(tr, h.c_str(), (int)h.size());
-  // 1 = 用包里的 ReadOrder 判重（libass 默认值，也是 mpv 的默认：DOCS/man/options.rst:3049
-  // 说 ReadOrder「libass 用它快速消除重复」）。之前这里写 0 = 不求判重，seek 回读的字幕包
-  // 就一条条叠进 track，同一条字幕能画出两三行。
+  // 1 = 用 ReadOrder 判重（libass 默认，mpv 也是默认：DOCS/man/options.rst:3049）。
+  // 解码器开了 flags2=+ass_ro_flush_noop，ReadOrder 在同一条轨里单调唯一，
+  // 所以它只会挡住坏文件里真正重复的 ReadOrder，不会误杀正常 cue（见 Sub.h 判重分工）。
   ass_set_check_readorder(tr, 1);
   track_ = tr;
   textMode_ = false;                // 不按画面高度重建：事件是流式的，重建会把已喂的全丢掉
@@ -128,30 +126,11 @@ void Sub::FlushEvents() {
   // 静态文件轨整份事件都在内存里，清了就没了；只有内嵌流式轨需要（也只能）清
   if (!embedded_) return;
   ass_flush_events(track_);   // 同时清掉 ReadOrder 位图（ass.c: ass_flush_events）
-  // 我们自己的判重表也要跟着清：清完之后同一句是可以再喂一遍的（那是新的一份事件）
-  seen_.clear();
-  seenQ_.clear();
 }
 
-// 同一条 cue 只许进 libass 一次。
-// libass 自己的判重只看 chunk 里的 ReadOrder（ass.c:1343-1345），而 ReadOrder 是
-// **每个解码器实例**自己数的：同一句从两条路喂进来（主解封装一路 + 换轨/定位时的回读）
-// 会带两个不同的号，判重失效、同一句叠成两行。所以按「起点+时长+正文」自己认一次。
 void Sub::FeedAss(long long startMs, long long durMs, const char* line) {
   if (!track_ || !line || !*line) return;
-  const size_t n = strlen(line);
-  uint64_t h = 1469598103934665603ull;
-  auto mix = [&h](const void* p, size_t k) {
-    const unsigned char* b = (const unsigned char*)p;
-    for (size_t i = 0; i < k; ++i) { h ^= b[i]; h *= 1099511628211ull; }
-  };
-  mix(&startMs, sizeof(startMs));
-  mix(&durMs, sizeof(durMs));
-  mix(line, n);
-  if (!seen_.insert(h).second) return;   // 这一条已经喂过
-  seenQ_.push_back(h);
-  if (seenQ_.size() > 8192) { seen_.erase(seenQ_.front()); seenQ_.pop_front(); }
-  ass_process_chunk(track_, line, (int)n, startMs, durMs);
+  ass_process_chunk(track_, line, (int)strlen(line), startMs, durMs);
 }
 
 bool Sub::Load(const std::wstring& path) {
@@ -174,8 +153,8 @@ void Sub::SetAdjust(int fontPx, int shiftPx) {
   adjShift_ = shiftPx;
 }
 
-void Sub::SyncFontScale(int frameH) {
-  if (!ren_ || frameH <= 0) return;
+bool Sub::SyncFontScale(int frameH) {
+  if (!ren_ || frameH <= 0) return false;
   double base = 17.0 * (double)frameH / 288.0;
   if (track_ && track_->PlayResY > 0 && track_->n_styles > 0) {
     int sid = track_->default_style;
@@ -186,9 +165,10 @@ void Sub::SyncFontScale(int frameH) {
   if (base < 1.0) base = 1.0;
   double scale = (base + (double)adjPx_) / base;
   scale = std::clamp(scale, 0.2, 6.0);
-  if (std::fabs(scale - fontScale_) < 1e-4) return;
+  if (std::fabs(scale - fontScale_) < 1e-4) return false;
   ass_set_font_scale(ren_, scale);
   fontScale_ = scale;
+  return true;
 }
 
 // 原生 ASS/SSA：整份交给 libass，样式、定位、特效都由脚本自己决定。
@@ -294,7 +274,7 @@ bool Sub::Render(double t, int frameW, int frameH, int bottomMargin) {
     layoutDirty = true;
     fontScale_ = -1;              // 基准字号随画面高变，下一句重算 font_scale
   }
-  SyncFontScale(frameH);          // Alt + - 的字号增量（对 ASS / srt / 内嵌一致）
+  if (SyncFontScale(frameH)) layoutDirty = true;   // Alt + - 的字号增量：缩放变了必须当帧重合成并换纹理
   if (bottomMargin != mb_) {
     // 底栏压住的那一条不算可用区域：交给 libass 自己避让（字幕上移），而不是我们裁字。
     // use_margins = 0 才是「不许画进这块」，=1 反而允许画进黑边（ass.h ass_set_use_margins）。

@@ -68,6 +68,9 @@ class Render2D {
   // face 为空时用界面字体（Microsoft YaHei UI）；图标用 "Segoe MDL2 Assets"
   float text(float x, float y, const std::wstring &s, int size, Color c,
              const wchar_t *face = nullptr);
+  // 非等比压高：宽度不变，字高按 sy 压缩（绕原中心上下对称）。用于图标只压高度不缩宽度。
+  float text_scaled(float x, float y, const std::wstring &s, int size, Color c,
+                    const wchar_t *face, float sy);
   // 量尺寸。它们会填字形/度量缓存，所以缓存成员是 mutable，方法本身是 const：
   // 布局与绘制代码里大量 const App& 的函数需要量文字宽度。
   float text_width(const std::wstring &s, int size, const wchar_t *face = nullptr) const;

@@ -3,7 +3,6 @@
 #include "Db.h"
 #include "Gfx.h"
 #include "Hud.h"
-#include "Audio.h"
 #include "Player.h"
 #include "Render2D.h"
 #include "Settings.h"
@@ -29,24 +28,86 @@ private:
     // resume=true：用户主动打开（双击/拖入/F3/命令行），按库里的位置续播；
     // false：A/Z 步进与连播，一律从头（那里要的是"接着看下一集"，不是"接着上次"）。
     void PlayIndex(int idx, bool resume = false);
-    void SavePlayPos();        // 把当前片的位置写进 VideoPlayer.db（换片前、关窗前各一次）
+    void SavePlayPos();        // 把当前片的位置写进 VideoPlayer.db；[playback] save_pos_on_close=0 时直接跳过
     void Advance();
     void ToggleMaximize();
     // 双击 = 真全屏：WS_POPUP + 铺满监视器 rcMonitor（连任务栏一起盖住）+ 置顶，写 ini。
     void ToggleFullscreen();
     void TogglePause();
-    void StepSpeed(int dir);        // ±0.1 一档（不越过 0.1）
-    void BeginSpeedHold(int dir);   // 按住 « » 连续调速：立即已走一档，400ms 后每 100ms 再走
+    void StepSpeed(int dir);        // « / » 一档，用 [playback] speed_step（默认 ±1.0）
+    void StepSpeedBy(double delta); // 任意增量（x1.0 数字固定 ±0.1）
+    void BeginSpeedHold(int dir, double delta);   // 按住连续调速：立即已走一档，400ms 后每 100ms 再走
     void EndSpeedHold();
     bool m_speedHold = false;
     int  m_speedDir = 0;
+    double m_speedHoldDelta = 0.1;
     void SeekByPercent(double pct, int sign);   // ←/→ = 1%，↑/↓ = 10%（时长百分比，ini 可改）
+    void SeekStep(int sign, bool vertical);     // 键盘快进退：按 [seek] mode 分派秒 / 比例
     void ToggleHud();          // 中键 / Tab：只切 UI 渲染，不动播放与连播逻辑
+    void ApplyAccent();        // 把 ini [theme] accent 同步到 HUD/播放头
+    void PickAccentColor();    // F2 强调色色块 → 打开自绘拾色器（同 F1/F2/右键菜单风格）
+    void OpenPicker();         // 拾色器：以当前 accentRgb 初始化 HSV + 记原色
+    void ClosePicker(bool commit);   // 关拾色器：commit=false 还原原色
+    uint32_t PickerRgb() const;      // 当前 HSV → 0xRRGGBB
+    void ApplyPickerLive();          // 把当前 HSV 立即写进 accent 并刷新底栏/播放头
+    LRESULT HandlePickerMouse(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+    LRESULT HandlePickerKey(UINT msg, WPARAM wp, LPARAM lp);
+    // F2 设置面板（模态；覆盖 ini 所有有效设置；鼠标事件全部拦截不穿透）
+    void OpenSettings();
+    void CloseSettings();
+    void BuildSettingRows(std::vector<HudSetRow>& rows) const;
+    void SetSettingBool(int id, bool v);
+    void SetSettingNum(int id, double v);
+    void CycleSettingSelect(int id, int dir);
+    void BuildSelectOptions(int id, std::vector<std::wstring>& opts, int& cur) const;
+    void ApplySelectOption(int id, int idx);
+    void OpenSettingDropdown(int id);
+    void CloseSettingDropdown();
+    double GetSettingNum(int id) const;
+    bool GetSettingBool(int id) const;
+    void SettingBeginEdit(int id);
+    void SettingCommitEdit(bool cancel);
+    void SettingAdjust(int id, int dir);
+    int SettingsTotalRows() const;
+    int SettingsVisualIndex(int id) const;
+    void SettingEnsureVisible(int id);
+    bool ParseHexSetting(const wchar_t* s, uint32_t& outRgb, std::wstring& outHex) const;
+    // F2 面板开着时的鼠标/键盘事件：从 Handle 里抽出，避免窗口消息分发直接摸 F2 内部表（kSetMeta）。
+    LRESULT HandleSettingsMouse(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+    LRESULT HandleSettingsKey(UINT msg, WPARAM wp, LPARAM lp);
+    // 底栏/指针的闲置逻辑：进度板自动隐藏只在「底栏不占位 + 播放中 + 未被 Ctrl 硬隐藏」时生效；
+    // 指针自动隐藏不看播放状态，但鼠标停在进度板上方时不藏。鼠标一动两者立即恢复。
+    bool CanAutoHideHud() const;
+    bool PointerBusy() const;
+    void EvaluateIdle();
+    void ArmIdleTimer();
+    void TouchMouseActivity();
+    void ApplyMuted(bool muted);
+    void ApplyVolume(int volume, bool fromSlider);
     void RequestScreenshot();
     void OpenMediaDialog();
     void OpenSubDialog();
     void LoadSubtitle(const std::wstring& path);
-    void CycleSubtitle();      // S：内嵌字幕轨循环（关 → 1 → 2 → …）
+    void CycleSubtitle();      // S：字幕轨循环（关 → 1 → 2 → …；统一序号：内嵌在前、外挂在后）
+    void SetSubtitleTrack(int next);   // 选字幕轨（统一序号：-1 = 关；0..N-1 内嵌；N.. 外挂）
+    int  ApplySubtitlePick(int next);  // 内实现：切换并返回实际生效的统一序号（-1 = 关）
+    int  SubTotal() const;             // 字幕轨总数 = 内嵌 + 外挂
+    int  SubCur() const;               // 当前字幕轨统一序号（-1 = 关）
+    std::vector<std::wstring> ExtSubs() const;   // 当前片同目录外挂字幕快照
+    int  ExtSubCount() const;
+    void CycleAudioTrack();    // 音轨图标左键：循环（关 → 1 → 2 → …）
+    void SetAudioTrack(int next);      // 选音轨（-1 = 关；>=0 = 第 next 条，落库）
+    // 居中列表弹层（右键字幕 = 字幕轨道；右键音轨 = 音轨；右键声音 = 音频设备）共用一套开关/滚动/键盘/命中
+    enum MenuKind { kMenuNone = 0, kMenuSubtitle = 1, kMenuAudioDevice = 2, kMenuAudioTrack = 3 };
+    void CloseMenu();
+    void OpenSubtitleMenu();
+    void OpenAudioMenu();
+    void OpenAudioTrackMenu();
+    int  MenuCount() const;
+    int  MenuSelected() const;
+    int  AudioDeviceIndex() const;
+    void ActivateMenuItem(int idx);
+    void ApplySavedAudioDevice();
     void ApplyWindowPlacement();   // 用 ini 里的矩形/最大化状态摆窗口并显示
     // 往 HKCU 写 Applications\VideoPlayer.exe（FriendlyAppName / DefaultIcon / shell\open\command）
     // 与 SupportedTypes + 各扩展名的 OpenWithList：这样「属性→打开方式」和右键「打开方式」里都有本项目，
@@ -103,16 +164,20 @@ private:
     Render2D m_r2d;
     bool m_r2dReady = false;
     Hud m_hud;
-    Audio m_audio;
     Player m_player;
     Sub m_sub;              // 字幕：libass 渲染，HUD 之前叠在画面上
     std::mutex m_subMtx;    // UI 线程换字幕 / 渲染线程取帧，同一把锁
+    // 外挂字幕（同目录 sidecar + 手动加载）：统一字幕序号 = 内嵌 [0..N-1] 接外挂 [N..N+E-1]。
+    std::vector<std::wstring> m_extSubs;   // 按 mpv external_files 优先级排序
+    int m_extCur = -1;                     // 当前外挂项（-1 = 未选；统一序号 = 内嵌数 + m_extCur）
+    mutable std::mutex m_extMtx;           // 护 m_extSubs / m_extCur（UI 写、渲染线程读）
 
     std::vector<std::wstring> m_files;
     int m_index = -1;
 
     std::atomic<bool>   m_loop{ true };
-    std::atomic<bool>   m_muted{ true };
+    std::atomic<bool>   m_muted{ false };
+    std::atomic<int>    m_volume{ 100 };
     std::atomic<float>  m_k{ 1.0f };
     std::atomic<float>  m_ox{ 0.0f }, m_oy{ 0.0f };
     std::atomic<double> m_stretch{ 1.0 };     // 时间轴放大倍率
@@ -126,10 +191,12 @@ private:
     bool m_flipV = false;        // 垂直翻转
     bool m_help = false;         // F1 快捷信息覆盖层
     bool m_autoSubPending = false;   // 内嵌字幕轨还在后台探测：就绪后自动挂第一条
+    bool m_autoAudioPending = false; // 音轨列表还没刷新：就绪后自动套上次选择
     // ── VideoPlayer.db 接进来的四件事 ────────────────────────────────────────
     MediaRec m_curRec{};                        // 当前片在库里的记录（换片那一刻读一次）
     std::atomic<double> m_openCacheDur{ 0.0 };  // 本次开片的缓存时长：真实 duration 到之前进度条先用它
     int  m_wantSub = -2;         // 本片想要的字幕轨（-2 = 没记录；-1 = 上次是关的；>=0 = 指定）
+    int  m_wantAudio = -2;       // 本片想要的音轨（-2 = 没记录；-1 = 上次是关的；>=0 = 指定）
     bool m_metaSaved = false;    // 本片的时长/尺寸/帧率已写回库（每片只写一次）
     std::atomic<int>    m_vidW{ 0 }, m_vidH{ 0 };   // 最近一帧的视频尺寸（UI 线程做位移钳制用）
     double m_aspect = 0.0;      // 视频源宽高比（w/h，0 = 未知）；90/270 旋转时取倒数
@@ -181,23 +248,57 @@ private:
     bool m_dragPan = false;
     bool m_dragWin = false;
     bool m_dragSeek = false;
-    // 画面未缩放时左键三件事：拖 = 移窗；双击 = 全屏/最大化（[keys] dblclick）；单击（松手没拖）= 播放/暂停
-    bool m_lbDown = false;        // 左键按在画面上（还没松）
+    // 画面左键三件事：单击（松手没拖）= 播放/暂停；拖 = 未缩放移窗 / 已缩放平移画面；双击 = 全屏/最大化（[keys] dblclick）
+    bool m_lbDown = false;        // 左键按在画面上（还没松）：未缩放/已缩放共用的单击候选状态
+    bool m_lbZoomed = false;      // 按下时画面已缩放（m_k>1.001）：越阈值后是平移画面，不是移窗
     bool m_winDragMoved = false;  // 这次按下已经越过系统拖动阈值（算拖，不再算单击）
     bool m_clickPending = false;  // 松手后等双击窗口期（WM_TIMER 到点没双击 → 执行单击）
     uint64_t m_downTick = 0;      // 左键按在画面上的时刻：按住 ≥500ms 松手不算单击（作废）
     uint64_t m_clickRevertTick = 0;  // dblclick_ms=0 时：刚立即切换过播放/暂停的时刻；双击来了就撤销这一次
     std::atomic<int> m_sideHover{ 0 };
     int m_sideShown = 0;                 // 渲染线程私有：上一帧画出来的侧边箭头状态  // 侧边悬停：-1 左（◀）、+1 右（▶）、0 无
-    POINT m_dragOrigin{};
+    POINT m_dragOrigin{};         // 未缩放移窗：按下的屏幕坐标（越阈值判断/窗口位移都用它）
+    POINT m_panOrigin{};          // 已缩放平移：按下的客户端坐标
     float m_originOx = 0, m_originOy = 0;
     RECT m_winOrigin{};
     bool m_hoverBar = false;
-    float m_hoverX = 0;
+    std::atomic<int> m_menuOpen{ kMenuNone };   // 居中列表弹层：0 无 / 1 字幕轨道 / 2 音频设备
+    int m_menuFirst = 0;                        // 列表滚动：首个可见项（绝对序号）
+    int m_menuHover = -1;                       // 列表高亮项（=-1 无；绝对序号）
+    // F2 设置面板状态（全为 POD；渲染线程读，UI 线程写，与现有 m_menu 状态同风格）
+    bool m_setOpen = false;
+    int m_setHover = -1;        // 键盘焦点设置项 id（↑↓/←→/Enter 作用对象）
+    int m_setHot = -1;          // 鼠标当前悬停的控件所在行（离开控件/画面即 -1，不复用为焦点）
+    SetPart m_setHoverPart = SetPart::None;   // 鼠标悬停的控件分区（只亮命中的控件自身）
+    bool m_setNavVisible = false;             // 键盘焦点条是否显示（键盘操作后显示，鼠标操作隐藏）
+    int m_setFirst = 0;         // 可见首行（含分组标题的视觉行序号）
+    int m_setDragId = -1;       // 正在拖的滑块设置 id
+    int m_setEditId = -1;       // 正在编辑文本的设置 id
+    int m_setDropId = -1;       // Select 行下拉列表打开中的设置 id（-1 未开）
+    int m_setDropHover = -1;    // 下拉列表悬停/焦点选项序号
+    bool m_setEditFresh = false; // 刚进入编辑：下一次输入/退格直接替换整段
+    int m_setEditCaret = 0;     // 编辑光标位置（0..字符数）
+    int m_setEditAnchor = 0;    // 选区锚点（与光标不同即有选区，蓝色高亮）
+    bool m_setEditDrag = false; // 正在编辑框内按住拖选（鼠标捕获）
+    wchar_t m_setEditText[32]{};
+    // 强调色拾色器（叠在 F2 之上的一层；m_setOpen 仍为 true，事件优先走 HandlePicker*）
+    bool m_pickOpen = false;
+    float m_pickH = 0.0f, m_pickS = 0.0f, m_pickV = 1.0f;   // HSV：H 0..360，S/V 0..1
+    uint32_t m_pickOrig = 0;           // 打开时的原色（取消时还原）
+    int m_pickDrag = 0;                // 0 无 / kPickSV / kPickHue
+    uint32_t m_pickCustom[16]{};       // 16 个自定义色槽（0xRRGGBB，本次运行内保留）
+    uint32_t m_pickCustomMask = 0;     // bit i = m_pickCustom[i] 已占用
+    int m_pickCustomNext = 0;          // 下一个写入槽（循环）
+    std::atomic<float> m_hoverX{ 0.0f };   // 拖动预览时进度条跟手的横坐标（UI 写 / 渲染线程读）
+    // 常显音量条：点击跳转、按住左右拖动连续调音量；静音由单击声音图标切换
+    bool  m_volBarDrag = false;
     double m_scrubSec = -1.0;   // 拖动预览的当前目标（帧量化后的秒，-1 = 没在拖）
     std::atomic<bool> m_hudHidden{ false };   // 底栏隐藏：实体底栏占一行，隐藏 = 画布长回整窗；写 ini（下次启动保持）
-    int  m_subPx = 0;           // 字幕字号增量（屏幕像素）
-    int  m_subShift = 0;        // 字幕垂直位移（屏幕像素，正 = 往上）
+    std::atomic<bool> m_hudAutoHidden{ false }; // 进度板闲置自动收起（仅在 hud_reserve=0 时发生；鼠标一动立即恢复）
+    bool m_cursorHidden = false;  // 鼠标指针已因闲置隐藏（WM_SETCURSOR 配合 SetCursor(nullptr)）
+    uint64_t m_lastActivity = 0;  // 最近一次鼠标活动时刻（自动隐藏共享计时起点）
+    std::atomic<int> m_subPx{ 0 };   // 字幕字号增量（屏幕像素；UI 写 / 渲染线程读）
+    std::atomic<int> m_subShift{ 0 };// 字幕垂直位移（屏幕像素，正 = 往上）
     uint64_t m_subSeekGen = 0;  // 上次已处理到的 seek 代数（变了就清 libass 事件）
     bool m_ctrlDown = false;    // 单独按 Ctrl 切进度板：按下标记（松手时才切）
     RECT m_restore{};

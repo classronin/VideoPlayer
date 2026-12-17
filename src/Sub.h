@@ -3,9 +3,7 @@
 // 参照实现：mpv sub/ass_mp.c（库/渲染器/字体初始化）、sub/sd_ass.c（ass_process_chunk 喂事件）、
 // sub/lavc_conv.c（avcodec_decode_subtitle2 得到 ASS 行）。颜色位序同样取自 mpv sub/draw_bmp.c:299-302。
 #include <cstdint>
-#include <deque>
 #include <string>
-#include <unordered_set>
 #include <vector>
 
 #include <ass/ass_types.h>
@@ -23,10 +21,15 @@ class Sub {
   // srt 等用我们自己的样式表），事件由 Player 解封装线程产出、这里逐条 ass_process_chunk。
   // 参照 mpv sub/sd_ass.c：ass_process_codec_private + ass_process_chunk。
   bool BeginEmbedded(const std::string& header, bool assScript, int frameH);
+  // 内嵌轨喂事件。判重责任只有一处（不要在这里再叠一套 hash 表——那是第三套判重，
+  // 而且在 libass 拒收时会把该句永久标记成"已喂"）：
+  //   1. Player 的 demux 顺序读：每次 SubReseek 前队列已清空，重读窗口只从 sec-3 开始一次；
+  //   2. SubReseek 推进 m_seekGen → 渲染线程在喂新 chunk 前 FlushEvents()（清事件 + ReadOrder 位图）；
+  //   3. libass 自己的 check_readorder=1（mpv 默认，DOCS/man/options.rst:3049）：防坏 mkv 的
+  //      重复 ReadOrder；解码器带 flags2=+ass_ro_flush_noop，每条 cue 的 ReadOrder 单调唯一。
   void FeedAss(long long startMs, long long durMs, const char* line);
-  // seek 之后把 libass 里已有事件全丢掉：解封装线程会从关键帧重读，同一条 cue 会再喂一遍，
-  // 不清就是"同一条字幕堆成两三行"。mpv 的同款开关是 --sub-clear-on-seek
-  // （DOCS/man/options.rst:3049：关掉跨 seek 的字幕缓存）。只对内嵌流式轨有意义，
+  // 重定位后把 libass 里的事件与 ReadOrder 位图清掉（同 mpv --sub-clear-on-seek）。
+  // Player::SubReseek 每次都会推进 m_seekGen，所以渲染线程看到新代数先清再喂；
   // 静态文件轨（整份已解析完）清了就没了，所以那种不动。
   void FlushEvents();
   bool Embedded() const { return embedded_; }
@@ -57,7 +60,7 @@ class Sub {
   bool LoadText(const std::wstring& path, int frameH);
   void FreeTrack();
   static float OutlineForHeight(int frameH);
-  void SyncFontScale(int frameH);   // 按 adjPx_ 与画面高重算并下发 ass_set_font_scale
+  bool SyncFontScale(int frameH);   // 按 adjPx_ 与画面高重算并下发 ass_set_font_scale
 
   ASS_Library* lib_ = nullptr;
   ASS_Renderer* ren_ = nullptr;
@@ -71,10 +74,6 @@ class Sub {
   double fontScale_ = -1;  // 上次下发的 ass_set_font_scale（-1 = 还没设过）
 
   std::vector<uint8_t> px_;   // bbox 区域的 BGRA（直通 alpha）
-  // 已经喂给 libass 的 cue（按「起点+时长+正文」认）：libass 只按 ReadOrder 判重，
-  // 而 ReadOrder 是每个解码器实例各自数的，同一句从两条路进来会叠成两行。
-  std::unordered_set<uint64_t> seen_;
-  std::deque<uint64_t> seenQ_;
   int bx_ = 0, by_ = 0, bw_ = 0, bh_ = 0;
   int fw_ = 0, fh_ = 0;       // 上次设置给 libass 的画面尺寸
   int mb_ = -1;               // 上次设置的底部保留高度

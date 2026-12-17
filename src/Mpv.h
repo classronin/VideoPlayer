@@ -9,6 +9,23 @@ struct mpv_render_context;
 
 class Gfx;
 
+// mpv audio-device-list 的一项：name 是写回 audio-device 的标识（如 auto / wasapi/{...}），
+// description 给用户看的设备名（系统本地化名称）。
+struct MpvAudioDevice {
+    std::string name;
+    std::string description;
+};
+
+// mpv track-list 里的音频轨一项（字段对应 mpv select.lua 的 format_track）。
+struct MpvAudioTrack {
+    int id = 0;
+    std::string title, lang, codec, profile;
+    int channels = 0;
+    int samplerate = 0;
+    bool selected = false;
+    bool external = false;
+};
+
 class Mpv {
 public:
     ~Mpv();
@@ -65,14 +82,21 @@ public:
     // 带防卡死：命令回复万一丢了（Close 途中、core 被打断），1.5 秒后强行放行，
     // 否则拖动会永久停发 seek —— 画面就彻底不动了。
     bool SeekBusy() const;
-    // 拖进度板用的关键帧 seek（保留：仅用于"手指飞速划过"时的即时占位，不作为最终画面）
-    void SeekKeyframe(double sec);
-    void StepFrames(int n);           // +1 播一格；-1 回一格（mpv 的 seek 模式）
     void SetSpeed(double s);
     void SetLoop(bool v);
     void SetMuted(bool v);
+    void SetVolume(double v);         // mpv volume，0~100
     void SetAudio(bool on);           // aid=auto / no
-    void SetOptionAtRuntime(const char* name, const char* val);
+    // 音频轨：缓存 track-list 里的音频项，事件线程在 file-loaded 时刷新（UI 线程可显式再刷）。
+    void RefreshAudioTracks();
+    std::vector<MpvAudioTrack> AudioTracks() const;
+    int AudioTrackCount() const { return m_audioTrackCount.load(); }
+    int AudioTrackSel() const { return m_audioTrackSel.load(); }   // 音频轨列表内下标；-1 = 未选/关闭
+    void SetAudioTrack(int id);       // id < 0 = aid=no；否则写 aid=<id>
+    // 音频输出设备：UI 线程同步读属性（渲染线程不许调，缓存由 Player 管）。
+    std::vector<MpvAudioDevice> AudioDevices() const;
+    std::string AudioDevice() const;  // 当前 audio-device 值（默认 "auto"）
+    void SetAudioDevice(const std::string& name);
 
 
     const std::string Error() const {
@@ -92,7 +116,6 @@ private:
     void EventProc();
     bool Cmd(std::initializer_list<const char*> args);
     bool GetDouble(const char* name, double& v) const;
-    bool GetFlag(const char* name, bool& v) const;
     bool CreateRenderContext();
     void DestroyTarget();
     void Err(const char* s) {
@@ -105,6 +128,10 @@ private:
     Gfx* m_gfx = nullptr;
     HWND m_hwnd = nullptr;
     UINT m_msg = 0;
+    mutable std::mutex m_audioTrackMtx;
+    std::vector<MpvAudioTrack> m_audioTracks;
+    std::atomic<int> m_audioTrackCount{ 0 };
+    std::atomic<int> m_audioTrackSel{ -1 };
 
     ComPtr<ID3D11Texture2D> m_tex;
     ComPtr<ID3D11ShaderResourceView> m_srv;

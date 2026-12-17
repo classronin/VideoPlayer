@@ -1,6 +1,7 @@
 #include "Util.h"
 #include <shlwapi.h>
 #include <chrono>
+#include <cmath>
 
 std::wstring Utf8ToWide(const std::string& s) {
     if (s.empty()) return {};
@@ -120,4 +121,45 @@ double NowSeconds() {
     using namespace std::chrono;
     static const auto t0 = steady_clock::now();
     return duration<double>(steady_clock::now() - t0).count();
+}
+uint32_t HsvToRgb(float h, float s, float v) {
+    h = std::fmod(h, 360.0f);
+    if (h < 0) h += 360.0f;
+    s = s < 0.0f ? 0.0f : (s > 1.0f ? 1.0f : s);
+    v = v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
+    const float c = v * s;
+    const float hp = h / 60.0f;
+    const float x = c * (1.0f - std::fabs(std::fmod(hp, 2.0f) - 1.0f));
+    float r = 0, g = 0, b = 0;
+    switch ((int)hp % 6) {
+    case 0: r = c; g = x; break;
+    case 1: r = x; g = c; break;
+    case 2: g = c; b = x; break;
+    case 3: g = x; b = c; break;
+    case 4: r = x; b = c; break;
+    default: r = c; b = x; break;
+    }
+    const float m = v - c;
+    auto ch = [m](float f) -> uint32_t {
+        float q = (f + m) * 255.0f;
+        int i = (int)(q + 0.5f);
+        return (uint32_t)(i < 0 ? 0 : (i > 255 ? 255 : i));
+    };
+    return (ch(r) << 16) | (ch(g) << 8) | ch(b);
+}
+
+void RgbToHsv(uint32_t rgb, float& h, float& s, float& v) {
+    const float r = float((rgb >> 16) & 0xFF) / 255.0f;
+    const float g = float((rgb >> 8) & 0xFF) / 255.0f;
+    const float b = float(rgb & 0xFF) / 255.0f;
+    const float mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
+    const float mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
+    const float d = mx - mn;
+    v = mx;
+    s = mx > 0.0f ? d / mx : 0.0f;
+    if (d <= 0.0f) { h = 0.0f; return; }
+    if (mx == r) h = 60.0f * std::fmod((g - b) / d, 6.0f);
+    else if (mx == g) h = 60.0f * ((b - r) / d + 2.0f);
+    else h = 60.0f * ((r - g) / d + 4.0f);
+    if (h < 0.0f) h += 360.0f;
 }

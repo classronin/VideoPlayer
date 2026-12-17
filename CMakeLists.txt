@@ -54,7 +54,7 @@ message(STATUS "libvips libs: ${VIPS_LIBS}")
 set(MPV_BUILD "${CMAKE_CURRENT_SOURCE_DIR}/mpv/build-static")
 foreach(_f "${MPV_BUILD}/libmpv.a" "${MPV_BUILD}/subprojects/libplacebo/src/libplacebo.a")
   if(NOT EXISTS "${_f}")
-    message(FATAL_ERROR "缺静态库：${_f}\n先跑 mpv 静态构建（参数见 VideoPlayer实现文档.md 第 25 节）")
+    message(FATAL_ERROR "缺静态库：${_f}\n先跑 mpv 静态构建（参数见 README.md「构建」节）")
   endif()
 endforeach()
 
@@ -65,7 +65,6 @@ add_executable(VideoPlayer
   src/Db.cpp
   src/Mpv.cpp
   src/Gfx.cpp
-  src/Audio.cpp
   src/Player.cpp
   src/Hud.cpp
   src/Ruler.cpp
@@ -74,6 +73,11 @@ add_executable(VideoPlayer
   src/Shot.cpp
   src/Sub.cpp
   src/App.cpp
+  src/AppSettings.cpp
+  src/AppView.cpp
+  src/AppPlayback.cpp
+  src/AppOverlay.cpp
+  src/AppRender.cpp
   src/ClassRonin_QRData.cpp
   src/VideoPlayer.rc
 )
